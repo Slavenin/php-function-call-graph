@@ -1,0 +1,33 @@
+services:
+  php:
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM php:8.2-cli
+        RUN apt-get update \
+          && apt-get install -y --no-install-recommends git unzip \
+          && rm -rf /var/lib/apt/lists/*
+        COPY --from=composer:2 /usr/bin/composer /usr/local/bin/composer
+    working_dir: /app
+    volumes:
+      - .:/app
+      - composer-cache:/tmp/composer-cache
+      - /home/max/projects/ekapusta:/project:ro
+    environment:
+      COMPOSER_CACHE_DIR: /tmp/composer-cache
+    command:
+      - sh
+      - -lc
+      - |
+        set -eu
+        composer install
+        php -l bin/php-call-graph
+        find src -name '*.php' -print0 | xargs -0 -n1 php -l
+        php bin/php-call-graph 'App\Service\OrderService::checkout' \
+          --project=tests/fixtures/simple \
+          --format=json \
+          --out=/tmp/call-graph.json
+        cat /tmp/call-graph.json
+
+volumes:
+  composer-cache:
