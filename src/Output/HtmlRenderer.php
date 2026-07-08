@@ -35,7 +35,7 @@ input { width: 100%; box-sizing: border-box; padding: 8px 10px; border: 1px soli
 button { padding: 7px 10px; border: 1px solid #cbd5e1; border-radius: 6px; background: #fff; cursor: pointer; }
 svg { width: 100%; height: 100%; display: block; }
 .node circle { stroke: #fff; stroke-width: 2px; }
-.node text { font-size: 11px; text-anchor: middle; paint-order: stroke; stroke: #fff; stroke-width: 3px; stroke-linejoin: round; }
+.node text { font-size: 9px; text-anchor: middle; paint-order: stroke; stroke: #fff; stroke-width: 2.5px; stroke-linejoin: round; }
 .link { stroke-width: 1.8px; }
 .link.incoming { stroke: #16a34a; }
 .link.outgoing { stroke: #dc2626; }
@@ -68,6 +68,7 @@ svg { width: 100%; height: 100%; display: block; }
 <script src="https://cdn.jsdelivr.net/npm/d3@7"></script>
 <script>
 const data = $json;
+const targetClass = data.target.includes("::") ? data.target.slice(0, data.target.lastIndexOf("::")) : null;
 document.getElementById("target").textContent = data.target;
 document.getElementById("nodeCount").textContent = data.nodes.length;
 document.getElementById("edgeCount").textContent = data.edges.length;
@@ -77,6 +78,7 @@ const root = svg.node();
 const g = svg.append("g");
 svg.call(d3.zoom().scaleExtent([0.1, 4]).on("zoom", event => g.attr("transform", event.transform)));
 
+const arrowLength = 10;
 const defs = svg.append("defs");
 addArrow("arrow-incoming", "#16a34a");
 addArrow("arrow-outgoing", "#dc2626");
@@ -108,8 +110,8 @@ const simulation = d3.forceSimulation(nodes)
     link
       .attr("x1", d => endpoint(d.source, d.target, radius(d.source) + 2).x)
       .attr("y1", d => endpoint(d.source, d.target, radius(d.source) + 2).y)
-      .attr("x2", d => endpoint(d.target, d.source, radius(d.target) + 2).x)
-      .attr("y2", d => endpoint(d.target, d.source, radius(d.target) + 2).y)
+      .attr("x2", d => endpoint(d.target, d.source, radius(d.target) + 2 + arrowLength).x)
+      .attr("y2", d => endpoint(d.target, d.source, radius(d.target) + 2 + arrowLength).y)
       .attr("marker-end", d => "url(#arrow-" + d.direction + ")");
     node.attr("transform", d => "translate(" + d.x + "," + d.y + ")");
   });
@@ -126,7 +128,15 @@ function selectNode(d) {
   document.getElementById("details").innerHTML =
     "<strong>" + escapeHtml(d.id) + "</strong><br>" + escapeHtml(d.file) + ":" + d.line + "<br>Incoming: " + incoming + "<br>Outgoing: " + outgoing;
 }
-function shortName(id) { const parts = id.split("\\\\"); return parts[parts.length - 1]; }
+function shortName(id) {
+  const sep = id.lastIndexOf("::");
+  if (sep === -1) { const parts = id.split("\\\\"); return parts[parts.length - 1]; }
+  const cls = id.slice(0, sep);
+  const method = id.slice(sep + 2);
+  if (cls === targetClass) { return method; }
+  const parts = cls.split("\\\\");
+  return parts[parts.length - 1] + "::" + method;
+}
 function radius(d) { return d.id === data.target ? 9 : 6; }
 function endpoint(from, to, offset) {
   const dx = to.x - from.x;
@@ -136,8 +146,8 @@ function endpoint(from, to, offset) {
 }
 function addArrow(id, color) {
   defs.append("marker")
-    .attr("id", id).attr("viewBox", "0 -5 10 10").attr("refX", 10).attr("refY", 0)
-    .attr("markerWidth", 7).attr("markerHeight", 7).attr("orient", "auto")
+    .attr("id", id).attr("viewBox", "0 -5 10 10").attr("refX", 0).attr("refY", 0)
+    .attr("markerUnits", "userSpaceOnUse").attr("markerWidth", arrowLength).attr("markerHeight", arrowLength).attr("orient", "auto")
     .append("path").attr("d", "M0,-5L10,0L0,5").attr("fill", color);
 }
 function escapeHtml(s) {

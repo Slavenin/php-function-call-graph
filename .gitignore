@@ -1,4 +1,5 @@
 vendor/
+var/
 *.html
 *.json
 .idea

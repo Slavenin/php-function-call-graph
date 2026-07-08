@@ -40,6 +40,8 @@ final class AnalyzeCommand extends Command
             ->addOption('show-infra', null, InputOption::VALUE_NONE, 'Show Symfony/Doctrine/vendor infrastructure nodes expanded')
             ->addOption('diagnose', null, InputOption::VALUE_NONE, 'Print index and target diagnostics')
             ->addOption('include-tests', null, InputOption::VALUE_NONE, 'Include PHP files and service configs under test directories')
+            ->addOption('no-cache', null, InputOption::VALUE_NONE, 'Ignore the per-file analysis cache and rebuild the index from scratch')
+            ->addOption('cache-dir', null, InputOption::VALUE_REQUIRED, 'Directory for the persistent per-file analysis cache (defaults to $PHP_CALL_GRAPH_CACHE_DIR or the system temp dir)')
             ->addOption('no-progress', null, InputOption::VALUE_NONE, 'Disable progress bars');
     }
 
@@ -62,12 +64,15 @@ final class AnalyzeCommand extends Command
         $showInfrastructure = (bool) $input->getOption('show-infra');
         $diagnose = (bool) $input->getOption('diagnose');
         $includeTests = (bool) $input->getOption('include-tests');
+        $useCache = !(bool) $input->getOption('no-cache');
+        $cacheDirOption = $input->getOption('cache-dir');
+        $cacheDir = is_string($cacheDirOption) && $cacheDirOption !== '' ? $cacheDirOption : null;
         $progress = $this->progressReporter($output, !(bool) $input->getOption('no-progress'));
 
         $output->writeln(sprintf('<info>Indexing %s</info>', $projectRoot));
 
         $containerMap = (new ContainerMapLoader())->load($projectRoot, $progress, $includeTests);
-        $index = (new ProjectIndexer())->index($projectRoot, $includeVendor, $containerMap, $progress, $includeTests);
+        $index = (new ProjectIndexer())->index($projectRoot, $includeVendor, $containerMap, $progress, $includeTests, $useCache, $cacheDir);
         $progress('message', ['message' => 'Building adjacency lists']);
         $graph = (new CallGraphBuilder())->build($index);
         if ($diagnose) {
@@ -152,6 +157,16 @@ final class AnalyzeCommand extends Command
                     $startedAt = microtime(true);
                     $lastPlainAt = $startedAt;
                     $output->writeln(sprintf('%s: 0/%d', $phase, $total));
+
+                    return;
+                }
+
+                if ($event === 'current') {
+                    $now = microtime(true);
+                    if ($current === 0 || ($now - $lastPlainAt) >= 5.0) {
+                        $output->writeln(sprintf('%s: analyzing %d/%d %s', $phase ?? 'Working', $current + 1, $total, (string) ($context['file'] ?? '')));
+                        $lastPlainAt = $now;
+                    }
 
                     return;
                 }

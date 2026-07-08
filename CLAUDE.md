@@ -1,0 +1,126 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project layout note
+
+The git repository, Composer project, and `.claude/` config all live in this directory
+(`php-call-graph`). The sibling `../untitled` directory is an empty PhpStorm project that
+only references this one via `.idea/`; no code lives there.
+
+## What this is
+
+A CLI that builds a static call graph around a single PHP method for PHP/Symfony projects,
+then renders it as an interactive D3 HTML page, Graphviz DOT, or JSON. Entry point is
+`bin/php-call-graph`, which registers a single default Symfony Console command, `analyze`
+(`src/Console/AnalyzeCommand.php`). Requires PHP 8.2+.
+
+## Commands
+
+```bash
+composer install
+
+# Analyze a method (project defaults to cwd; out defaults to call-graph.html)
+vendor/bin/php-call-graph 'App\Service\OrderService::checkout' \
+  --project=/path/to/symfony/project --format=html --out=call-graph.html --depth=8
+```
+
+Useful flags: `--format=html|dot|json`, `--depth=N` (BFS radius each direction),
+`--include-vendor`, `--show-infra` (expand/traverse vendor/Symfony/Doctrine infra nodes
+instead of leaving them as boundary leaves), `--include-tests`, `--diagnose` (print index +
+target stats and, on a miss, similar method ids), `--no-cache` (ignore the per-file analysis
+cache and rebuild from scratch), `--no-progress`.
+
+Lint (there is no unit-test suite despite the `.idea/phpunit.xml` config — `tests/` contains
+only fixture projects to analyze, no `*Test.php`):
+
+```bash
+php -l bin/php-call-graph
+find src -name '*.php' -print0 | xargs -0 -n1 php -l
+```
+
+Full smoke test in a clean PHP 8.2 container (installs deps, lints, renders JSON against the
+fixture, prints it): `docker compose run --rm php`. Note `compose.yml` bind-mounts a
+machine-specific host path (`/home/max/projects/ekapusta`) as `/project:ro` — a real project
+to analyze, unrelated to the smoke test's fixture run.
+
+`phpstan/phpstan` is a runtime dependency used as a library (see below), **not** a linter for
+this codebase; there is no `phpstan.neon` here.
+
+## Pipeline architecture
+
+`AnalyzeCommand::execute` wires five stages; read them in order to understand a run:
+
+1. **`Symfony\ContainerMapLoader::load`** → `array<serviceId, class>`. Scans `Resources/config`
+   service XML/YAML plus compiled `var/cache/*Container.xml`. (YAML is parsed with regex, not a
+   YAML lib.)
+
+2. **`Analysis\ProjectIndexer::index`** → a `ProjectIndex` (classes, methods, services). Two
+   sub-passes, gated by a per-file cache (see below):
+   - *Declarations* (`collectDeclarations`): nikic/php-parser walks every file, recording
+     classes/interfaces/traits, methods, property types, constructor-promoted + assigned
+     property types, and return types. `NameResolver` fully-qualifies names. Returns the created
+     `ClassInfo`/`MethodInfo` (so they can be cached).
+   - *Calls* (`PhpStan\PhpStanCallCollector::collect` + `applyPhpStanCalls`): **PHPStan is the
+     active call-resolution engine.** It boots a PHPStan container and runs `FileAnalyser` over
+     the files needing analysis with four custom `Rule`s (`MethodCallRule`, `StaticCallRule`,
+     `NewRule`, `FunctionCallRule`) that push `CallRecord`s into the static `CallStorage`.
+     `collect($root, $allFiles, $filesToAnalyze, …)` takes the full file list as type-resolution
+     context but only extracts calls from `$filesToAnalyze`. Records carry the callee's
+     PHPStan-inferred type(s); `applyPhpStanCalls` then resolves each to concrete method id(s)
+     via `ProjectIndex::resolveMethods` (which follows parent classes, and fans out to
+     interface/parent implementors) and appends `CallSite`s to the caller `MethodInfo`.
+
+3. **`Graph\CallGraphBuilder::build`** → `CallGraph`: one node per indexed method, one edge per
+   call whose callee node exists. `CallGraph` maintains `in`/`out` adjacency lists.
+
+4. **`Graph\GraphSlice::around`** → BFS forward and backward from the target id up to `--depth`.
+   Nodes flagged `infrastructure` (vendor path, or `Symfony\`/`Doctrine\`/`Psr\`/`PHPUnit\`
+   namespace) appear as boundary nodes but are not traversed through unless `--show-infra`.
+   Target lookup is case-insensitive.
+
+5. **`Output\{Html,Dot,Json}Renderer`** renders the slice to the `--out` file.
+
+### Incremental cache (`Cache\IndexCache`)
+
+Between runs, each file's contribution to the index (its `ClassInfo`/`MethodInfo` declarations
+plus the `CallRecord`s extracted from it) is cached as `<baseDir>/index-<hash>/<sha1(path)>.json`,
+keyed on the file's content `sha1`. On a rerun, unchanged files are served from cache and only
+changed/new files are re-parsed and re-run through PHPStan (the dominant cost); if every file is
+cached the PHPStan pass is skipped entirely. The cache dir hash also folds in the
+`--include-vendor`/`--include-tests` flags and an `IndexCache::VERSION` constant — **bump
+`VERSION` whenever the cached shape or the extraction logic changes**, or stale entries will be
+reused.
+
+`<baseDir>` resolves in this order: `--cache-dir` option → `$PHP_CALL_GRAPH_CACHE_DIR` env →
+`sys_get_temp_dir()/php-call-graph`. **In Docker this matters:** `docker compose run --rm`
+destroys the container (and its `/tmp`) every run, so `compose.yml` mounts a named
+`callgraph-cache` volume at `/cache` and sets `PHP_CALL_GRAPH_CACHE_DIR=/cache` to keep the cache
+alive across runs. The project being analyzed is mounted read-only (`/project:ro`), so the cache
+deliberately lives outside it. The actual cache dir is printed as a progress message each run.
+
+Correctness caveat (accepted trade-off): declarations are a pure function of a file's bytes, but
+call records depend on PHPStan's cross-file type inference. If file Y changes a return type, a
+cached caller in file X keeps stale edges until X itself changes. Use `--no-cache` to force a
+full, correct rebuild.
+
+### Conventions and gotchas
+
+- **Node ids**: `Fully\Qualified\Class::method` for methods; `funcName()` for free functions.
+  See `Support\PhpName` (`methodId`/`functionId`/`typeToString`/`isBuiltin`) — reuse it rather
+  than formatting ids by hand.
+- **Real edges vs. visual chains**: every `GraphEdge`'s `from` is the *lexical* enclosing method
+  (correct for reachability/BFS). A fluent chain `a()->b()->c()` would otherwise fork all calls
+  off the enclosing method, so `MethodCallRule::visualPredecessor` records a `visualFrom` on each
+  chained call pointing at the *preceding* call's callee. The renderer (`HtmlRenderer.php`, the
+  `l.source = byId.get(l.visualFrom || l.from)` line) draws the source from `visualFrom` when set,
+  yielding a linear chain. `visualFrom` is purely cosmetic — slicing/traversal always uses `from`.
+- **PHPStan parser hack**: in direct `FileAnalyser` mode PHPStan leaves method bodies empty, so
+  `PhpStanCallCollector::useRichParser` swaps in the `currentPhpVersionRichParser` service via
+  reflection to get expression nodes. The collector also honors the target project's
+  `phpstan.neon`/`phpstan.neon.dist` if present.
+- **Dormant custom-AST path**: `ProjectIndexer::collectCalls`/`findCalls` and
+  `Analysis\MethodScope` implement an alternative, hand-rolled call/type resolver (and are the
+  only consumers of the `ProjectIndex::$services` container map, e.g. `$container->get(...)`
+  resolution). `index()` does **not** call them — they are not part of the active pipeline. If
+  you touch call extraction, confirm which path you mean.

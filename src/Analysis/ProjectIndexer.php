@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace PhpCallGraph\Analysis;
 
+use PhpCallGraph\Cache\IndexCache;
+use PhpCallGraph\PhpStan\CallRecord;
+use PhpCallGraph\PhpStan\PhpStanCallCollector;
 use PhpCallGraph\Support\PhpName;
 use PhpParser\Error;
 use PhpParser\Node;
@@ -22,43 +25,139 @@ final class ProjectIndexer
      * @param array<string, string> $containerMap
      * @param null|callable(string, array<string, mixed>): void $progress
      */
-    public function index(string $projectRoot, bool $includeVendor, array $containerMap, ?callable $progress = null, bool $includeTests = false): ProjectIndex
+    public function index(string $projectRoot, bool $includeVendor, array $containerMap, ?callable $progress = null, bool $includeTests = false, bool $useCache = true, ?string $cacheDir = null): ProjectIndex
     {
         $index = new ProjectIndex($containerMap);
         $parser = (new ParserFactory())->createForHostVersion();
+        $cache = new IndexCache($projectRoot, $useCache, ($includeVendor ? 'v' : '') . ($includeTests ? 't' : ''), $cacheDir);
+
         $progress?->__invoke('message', ['message' => 'Discovering PHP files']);
         $files = $this->phpFiles($projectRoot, $includeVendor, $includeTests);
         $progress?->__invoke('message', ['message' => sprintf('Discovered %d PHP files', count($files))]);
 
+        /** @var list<string> $toAnalyze Files with no valid cache entry: re-parse and re-run PHPStan. */
+        $toAnalyze = [];
+        /** @var array<string, array{classes: list<ClassInfo>, methods: list<MethodInfo>}> $freshDeclarations */
+        $freshDeclarations = [];
+        /** @var array<string, string> $hashes */
+        $hashes = [];
+        /** @var CallRecord[] $cachedRecords */
+        $cachedRecords = [];
+        $cacheHits = 0;
+
         $progress?->__invoke('start', ['phase' => 'Pass 1/2: declarations', 'total' => count($files)]);
         foreach ($files as $file) {
-            $stmts = $this->parseFile($parser, $file);
-            if ($stmts === null) {
+            $hash = $cache->hash($file);
+            $hashes[$file] = $hash;
+            $entry = $cache->get($file, $hash);
+
+            if ($entry !== null) {
+                foreach ($entry['classes'] as $class) {
+                    $index->addClass($class);
+                }
+                foreach ($entry['methods'] as $method) {
+                    $index->addMethod($method);
+                }
+                foreach ($entry['calls'] as $record) {
+                    $cachedRecords[] = $record;
+                }
+                ++$cacheHits;
                 $progress?->__invoke('advance', ['file' => $file]);
                 continue;
             }
 
-            $this->collectDeclarations($index, $stmts, $file, $projectRoot);
+            $stmts = $this->parseFile($parser, $file);
+            $freshDeclarations[$file] = $stmts === null
+                ? ['classes' => [], 'methods' => []]
+                : $this->collectDeclarations($index, $stmts, $file, $projectRoot);
             unset($stmts);
+            $toAnalyze[] = $file;
             $progress?->__invoke('advance', ['file' => $file]);
         }
         $progress?->__invoke('finish', ['phase' => 'Pass 1/2: declarations']);
 
-        $progress?->__invoke('start', ['phase' => 'Pass 2/2: calls', 'total' => count($files)]);
-        foreach ($files as $file) {
-            $stmts = $this->parseFile($parser, $file);
-            if ($stmts === null) {
-                $progress?->__invoke('advance', ['file' => $file]);
+        if ($useCache) {
+            $progress?->__invoke('message', ['message' => sprintf('Cache dir: %s', $cache->directory())]);
+            $progress?->__invoke('message', ['message' => sprintf('Cache: %d/%d files reused, %d to (re)analyze', $cacheHits, count($files), count($toAnalyze))]);
+        }
+
+        $freshRecords = [];
+        if ($toAnalyze !== []) {
+            $freshRecords = (new PhpStanCallCollector())->collect($projectRoot, $files, $toAnalyze, $progress);
+        } else {
+            $progress?->__invoke('message', ['message' => 'All files served from cache; skipping PHPStan pass']);
+        }
+
+        if ($cache->enabled()) {
+            /** @var array<string, CallRecord[]> $recordsByFile */
+            $recordsByFile = [];
+            foreach ($freshRecords as $record) {
+                $recordsByFile[$record->file][] = $record;
+            }
+            foreach ($toAnalyze as $file) {
+                $declaration = $freshDeclarations[$file] ?? ['classes' => [], 'methods' => []];
+                $cache->put($file, $hashes[$file], $declaration['classes'], $declaration['methods'], $recordsByFile[$file] ?? []);
+            }
+        }
+
+        $this->applyPhpStanCalls($index, array_merge($cachedRecords, $freshRecords), $progress);
+
+        return $index;
+    }
+
+    /**
+     * @param CallRecord[] $records
+     * @param null|callable(string, array<string, mixed>): void $progress
+     */
+    private function applyPhpStanCalls(ProjectIndex $index, array $records, ?callable $progress = null): void
+    {
+        /** @var array<string, list<string>> $methodResolutionCache */
+        $methodResolutionCache = [];
+        /** @var array<string, string|null> $visualResolutionCache */
+        $visualResolutionCache = [];
+
+        $progress?->__invoke('start', ['phase' => 'Resolving PHPStan calls', 'total' => count($records)]);
+        foreach ($records as $record) {
+            $method = $index->methods[$record->caller] ?? null;
+            if ($method === null) {
+                $progress?->__invoke('advance');
                 continue;
             }
 
-            $this->collectCalls($index, $stmts, $file);
-            unset($stmts);
-            $progress?->__invoke('advance', ['file' => $file]);
-        }
-        $progress?->__invoke('finish', ['phase' => 'Pass 2/2: calls']);
+            if ($record->calleeMethod === '') {
+                $callee = PhpName::functionId($record->calleeClass);
+                if (!isset($index->methods[$callee])) {
+                    $progress?->__invoke('advance');
+                    continue;
+                }
 
-        return $index;
+                $method->calls[] = new CallSite($record->caller, $callee, $record->label, $record->file, $record->line, true);
+                $progress?->__invoke('advance');
+                continue;
+            }
+
+            $resolutionKey = $record->calleeClass . '::' . strtolower($record->calleeMethod);
+            $callees = $methodResolutionCache[$resolutionKey] ??= $index->resolveMethods($record->calleeClass, $record->calleeMethod);
+            foreach ($callees as $callee) {
+                $visualFrom = null;
+                if ($record->visualFromClass !== null && $record->visualFromMethod !== null) {
+                    $visualKey = $record->visualFromClass . '::' . strtolower($record->visualFromMethod);
+                    $visualFrom = $visualResolutionCache[$visualKey] ??= $index->resolveMethod($record->visualFromClass, $record->visualFromMethod);
+                }
+
+                $method->calls[] = new CallSite(
+                    $record->caller,
+                    $callee,
+                    $record->label,
+                    $record->file,
+                    $record->line,
+                    true,
+                    $visualFrom,
+                );
+            }
+            $progress?->__invoke('advance');
+        }
+        $progress?->__invoke('finish', ['phase' => 'Resolving PHPStan calls']);
     }
 
     /** @return list<string> */
@@ -121,9 +220,16 @@ final class ProjectIndexer
         }
     }
 
-    /** @param list<Stmt> $stmts */
-    private function collectDeclarations(ProjectIndex $index, array $stmts, string $file, string $projectRoot): void
+    /**
+     * @param list<Stmt> $stmts
+     * @return array{classes: list<ClassInfo>, methods: list<MethodInfo>}
+     */
+    private function collectDeclarations(ProjectIndex $index, array $stmts, string $file, string $projectRoot): array
     {
+        /** @var list<ClassInfo> $collectedClasses */
+        $collectedClasses = [];
+        /** @var list<MethodInfo> $collectedMethods */
+        $collectedMethods = [];
         $finder = new NodeFinder();
         foreach ($this->namespaceBlocks($stmts) as [$namespace, $blockStmts, $aliases]) {
         foreach ($finder->findInstanceOf($blockStmts, Stmt\ClassLike::class) as $classNode) {
@@ -152,6 +258,7 @@ final class ProjectIndexer
                 }
             }
             $index->addClass($classInfo);
+            $collectedClasses[] = $classInfo;
 
             foreach ($classNode->stmts as $member) {
                 if ($member instanceof Stmt\Property) {
@@ -171,7 +278,7 @@ final class ProjectIndexer
                     }
 
                     $methodName = $member->name->toString();
-                    $index->addMethod(new MethodInfo(
+                    $methodInfo = new MethodInfo(
                         PhpName::methodId($className, $methodName),
                         $className,
                         $methodName,
@@ -179,7 +286,9 @@ final class ProjectIndexer
                         $member->getStartLine(),
                         $this->isInfrastructure($className, $file, $projectRoot),
                         PhpName::typeToString($member->returnType, $className),
-                    ));
+                    );
+                    $index->addMethod($methodInfo);
+                    $collectedMethods[] = $methodInfo;
                 }
             }
         }
@@ -190,7 +299,7 @@ final class ProjectIndexer
                 continue;
             }
 
-            $index->addMethod(new MethodInfo(
+            $functionInfo = new MethodInfo(
                 PhpName::functionId($functionName),
                 null,
                 $functionName,
@@ -198,9 +307,13 @@ final class ProjectIndexer
                 $functionNode->getStartLine(),
                 $this->isInfrastructure($functionName, $file, $projectRoot),
                 PhpName::typeToString($functionNode->returnType),
-            ));
+            );
+            $index->addMethod($functionInfo);
+            $collectedMethods[] = $functionInfo;
         }
         }
+
+        return ['classes' => $collectedClasses, 'methods' => $collectedMethods];
     }
 
     /** @param list<Stmt> $stmts */

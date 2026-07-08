@@ -12,9 +12,13 @@ services:
     volumes:
       - .:/app
       - composer-cache:/tmp/composer-cache
+      - callgraph-cache:/cache
       - /home/max/projects/ekapusta:/project:ro
     environment:
       COMPOSER_CACHE_DIR: /tmp/composer-cache
+      # Persist the per-file analysis cache on a named volume so it survives
+      # `docker compose run --rm` recreating the container each time.
+      PHP_CALL_GRAPH_CACHE_DIR: /cache
     command:
       - sh
       - -lc
@@ -31,3 +35,4 @@ services:
 
 volumes:
   composer-cache:
+  callgraph-cache:

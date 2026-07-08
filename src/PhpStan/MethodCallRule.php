@@ -1,0 +1,79 @@
+<?php
+
+declare(strict_types=1);
+
+namespace PhpCallGraph\PhpStan;
+
+use PHPStan\Analyser\Scope;
+use PHPStan\Rules\Rule;
+use PhpParser\Node;
+use PhpParser\Node\Expr;
+use PhpParser\Node\Expr\MethodCall;
+use PhpParser\Node\Expr\New_;
+use PhpParser\Node\Expr\StaticCall;
+
+/** @implements Rule<MethodCall> */
+final class MethodCallRule implements Rule
+{
+    public function getNodeType(): string
+    {
+        return MethodCall::class;
+    }
+
+    public function processNode(Node $node, Scope $scope): array
+    {
+        if (!$node instanceof MethodCall || !$node->name instanceof Node\Identifier) {
+            return [];
+        }
+
+        $caller = CallerId::fromScope($scope);
+        if ($caller === null) {
+            return [];
+        }
+
+        $method = $node->name->toString();
+        [$visualFromClass, $visualFromMethod] = $this->visualPredecessor($node->var, $scope);
+
+        foreach (TypeClassNames::get($scope->getType($node->var)) as $class) {
+            CallStorage::add(new CallRecord(
+                $caller,
+                $class,
+                $method,
+                $method,
+                $scope->getFile(),
+                $node->getStartLine(),
+                $visualFromClass,
+                $visualFromMethod,
+            ));
+        }
+
+        return [];
+    }
+
+    /**
+     * When the receiver of this call is itself a call (a fluent chain such as
+     * a()->b()->c()), the visual predecessor of this call is that inner call,
+     * so the chain renders linearly instead of every hop forking off a single
+     * root node. The lexical caller (real graph edge) is left untouched.
+     *
+     * @return array{0: string|null, 1: string|null} [visualFromClass, visualFromMethod]
+     */
+    private function visualPredecessor(Expr $receiver, Scope $scope): array
+    {
+        if ($receiver instanceof New_ && $receiver->class instanceof Node\Name) {
+            return [$scope->resolveName($receiver->class), '__construct'];
+        }
+
+        if ($receiver instanceof MethodCall && $receiver->name instanceof Node\Identifier) {
+            $classes = TypeClassNames::get($scope->getType($receiver->var));
+
+            return [$classes[0] ?? null, $receiver->name->toString()];
+        }
+
+        if ($receiver instanceof StaticCall && $receiver->name instanceof Node\Identifier && $receiver->class instanceof Node\Name) {
+            return [$scope->resolveName($receiver->class), $receiver->name->toString()];
+        }
+
+        return [null, null];
+    }
+}
