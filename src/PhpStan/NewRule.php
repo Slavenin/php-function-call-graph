@@ -29,7 +29,7 @@ final class NewRule implements Rule
         }
 
         $class = $scope->resolveName($node->class);
-        CallStorage::add(new CallRecord($caller, $class, '__construct', 'new ' . $class, $scope->getFile(), $node->getStartLine()));
+        CallStorage::add(new CallRecord($caller, $class, '__construct', 'new ' . $class, $scope->getFile(), $node->getStartLine(), static: true));
 
         return [];
     }

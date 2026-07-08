@@ -42,6 +42,32 @@ final class ProjectIndex
         return $methods[0] ?? null;
     }
 
+    /**
+     * Resolve a non-polymorphic dispatch (static::/self::/parent::/new) to the
+     * single concrete method declared on the class or its nearest ancestor.
+     * Unlike {@see resolveMethods} this never fans out to sibling implementors,
+     * so e.g. `parent::__construct()` does not spray edges across every subclass.
+     */
+    public function resolveDirectMethod(string $className, string $method): ?string
+    {
+        $current = $className;
+        while ($current !== '') {
+            $info = $this->classes[$current] ?? null;
+            if ($info === null) {
+                return null;
+            }
+
+            $methodInfo = $info->methods[strtolower($method)] ?? null;
+            if ($methodInfo !== null) {
+                return $methodInfo->id;
+            }
+
+            $current = $info->parent ?? '';
+        }
+
+        return null;
+    }
+
     public function resolvePropertyType(string $className, string $property): ?string
     {
         $current = $className;

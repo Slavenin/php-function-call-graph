@@ -30,7 +30,7 @@ final class StaticCallRule implements Rule
 
         $class = $scope->resolveName($node->class);
         $method = $node->name->toString();
-        CallStorage::add(new CallRecord($caller, $class, $method, $class . '::' . $method, $scope->getFile(), $node->getStartLine()));
+        CallStorage::add(new CallRecord($caller, $class, $method, $class . '::' . $method, $scope->getFile(), $node->getStartLine(), static: true));
 
         return [];
     }

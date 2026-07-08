@@ -21,57 +21,85 @@ final class HtmlRenderer
 <title>PHP Call Graph</title>
 <style>
 html, body { margin: 0; height: 100%; font-family: Arial, sans-serif; color: #111827; background: #f8fafc; }
-#app { display: grid; grid-template-columns: 320px 1fr; height: 100%; }
-aside { border-right: 1px solid #d1d5db; padding: 16px; overflow: auto; background: #fff; }
-main { position: relative; overflow: hidden; }
-h1 { font-size: 18px; line-height: 1.25; margin: 0 0 12px; }
-.metric { display: grid; grid-template-columns: 1fr auto; gap: 8px; font-size: 13px; margin: 8px 0; }
+#app { position: relative; height: 100%; }
+main { position: absolute; inset: 0; overflow: hidden; }
+aside { position: absolute; top: 12px; left: 12px; width: 288px; max-height: calc(100% - 24px); box-sizing: border-box; overflow: auto; padding: 14px 16px; background: #fff; border: 1px solid #d1d5db; border-radius: 10px; box-shadow: 0 8px 24px rgba(15,23,42,.12); z-index: 5; }
+h1 { font-size: 16px; line-height: 1.25; margin: 0 0 12px; }
+.metric { display: grid; grid-template-columns: auto 1fr; gap: 8px; font-size: 13px; margin: 8px 0; }
+.metric strong { text-align: right; word-break: break-all; }
+#target { font-size: 11px; }
 .legend { display: grid; gap: 8px; margin: 14px 0; font-size: 12px; }
 .legend-item { position: relative; display: inline-flex; align-items: center; gap: 7px; width: fit-content; cursor: help; }
 .legend-item:hover::after { content: attr(data-hint); position: absolute; left: 0; top: 22px; z-index: 10; width: 250px; padding: 8px 9px; border: 1px solid #cbd5e1; border-radius: 6px; background: #fff; color: #111827; box-shadow: 0 8px 24px rgba(15,23,42,.14); line-height: 1.35; }
 .swatch { width: 22px; height: 3px; display: inline-block; border-radius: 2px; }
 .swatch.dashed { background: repeating-linear-gradient(90deg, #64748b 0 7px, transparent 7px 11px); }
-input { width: 100%; box-sizing: border-box; padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 6px; }
-button { padding: 7px 10px; border: 1px solid #cbd5e1; border-radius: 6px; background: #fff; cursor: pointer; }
+.swatch.ring { width: 14px; height: 14px; border-radius: 50%; background: transparent; border: 1.5px dashed #f59e0b; }
+#search { width: 100%; box-sizing: border-box; padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 6px; }
+.controls input[type=checkbox] { margin: 0; flex: 0 0 auto; }
+.controls { display: flex; flex-direction: column; gap: 7px; margin: 10px 0; }
+.controls .buttons { display: flex; gap: 6px; }
+.controls .buttons button { flex: 1; }
+.controls label { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; white-space: nowrap; cursor: pointer; }
+button { padding: 7px 10px; border: 1px solid #cbd5e1; border-radius: 6px; background: #fff; cursor: pointer; font-size: 12px; }
+button:hover { background: #f1f5f9; }
 svg { width: 100%; height: 100%; display: block; }
-.node circle { stroke: #fff; stroke-width: 2px; }
-.node text { font-size: 9px; text-anchor: middle; paint-order: stroke; stroke: #fff; stroke-width: 2.5px; stroke-linejoin: round; }
-.link { stroke-width: 1.8px; }
+.node { cursor: pointer; }
+.node .core { stroke: #fff; stroke-width: 2px; }
+.node .ring { fill: none; stroke: #f59e0b; stroke-width: 1.5px; stroke-dasharray: 2 3; opacity: 0; }
+.node.expandable .ring { opacity: 1; }
+.node .lbl { font-size: 9px; text-anchor: middle; paint-order: stroke; stroke: #fff; stroke-width: 2.5px; stroke-linejoin: round; opacity: 0; pointer-events: none; }
+.node.labeled .lbl { opacity: 1; }
+.node .toggle { cursor: pointer; }
+.node .toggle-bg { fill: #f59e0b; stroke: #fff; stroke-width: 1.5px; }
+.node .toggle.collapse .toggle-bg { fill: #64748b; }
+.node .toggle-lbl { fill: #fff; font-size: 9px; font-weight: bold; text-anchor: middle; pointer-events: none; }
+.node.dim { opacity: 0.32; }
+.link { stroke-width: 1.8px; fill: none; }
 .link.incoming { stroke: #16a34a; }
 .link.outgoing { stroke: #dc2626; }
 .link.internal { stroke: #64748b; stroke-dasharray: 5 4; }
-.target circle { fill: #d97706; }
-.infra circle { fill: #94a3b8; }
-.app circle { fill: #2563eb; }
-.selected circle { stroke: #111827; stroke-width: 3px; }
+.link.dim { opacity: 0.22; }
+.link.hl { stroke-width: 3px; }
+.target .core { fill: #d97706; }
+.infra .core { fill: #94a3b8; }
+.app .core { fill: #2563eb; }
+.selected .core, .match .core { stroke: #111827; stroke-width: 3px; }
 #details { margin-top: 16px; font-size: 13px; word-break: break-word; }
-@media (max-width: 760px) { #app { grid-template-columns: 1fr; grid-template-rows: 220px 1fr; } aside { border-right: 0; border-bottom: 1px solid #d1d5db; } }
+#tip { position: fixed; display: none; z-index: 20; pointer-events: none; max-width: 460px; padding: 6px 9px; border-radius: 6px; background: #111827; color: #f8fafc; font-size: 12px; line-height: 1.35; box-shadow: 0 8px 24px rgba(15,23,42,.28); word-break: break-all; }
+@media (max-width: 760px) { aside { right: 12px; width: auto; } }
 </style>
 </head>
 <body>
 <div id="app">
   <aside>
-    <h1>PHP Call Graph</h1>
-    <div class="metric"><span>Target</span><strong id="target"></strong></div>
-    <div class="metric"><span>Nodes</span><strong id="nodeCount"></strong></div>
-    <div class="metric"><span>Edges</span><strong id="edgeCount"></strong></div>
+    <h1>Граф вызовов</h1>
+    <div class="metric"><span>Цель</span><strong id="target"></strong></div>
+    <div class="metric"><span>Узлы</span><strong id="nodeCount"></strong></div>
+    <div class="metric"><span>Рёбра</span><strong id="edgeCount"></strong></div>
     <div class="legend">
-      <span class="legend-item" data-hint="A method or function that directly calls the selected target method."><i class="swatch" style="background:#16a34a"></i>Incoming to target</span>
-      <span class="legend-item" data-hint="A method or function called directly by the selected target method."><i class="swatch" style="background:#dc2626"></i>Outgoing from target</span>
-      <span class="legend-item" data-hint="A continuation inside the expanded slice: it is not a direct call to or from the target, but it shows the next hop after an incoming or outgoing node."><i class="swatch dashed"></i>Expanded continuation</span>
+      <span class="legend-item" data-hint="Метод или функция, которая напрямую вызывает выбранный целевой метод."><i class="swatch" style="background:#16a34a"></i>Входящие в цель</span>
+      <span class="legend-item" data-hint="Метод или функция, вызываемая напрямую из целевого метода."><i class="swatch" style="background:#dc2626"></i>Исходящие из цели</span>
+      <span class="legend-item" data-hint="Продолжение внутри раскрытого среза: не прямой вызов к цели или из неё, а следующий шаг после входящего/исходящего узла."><i class="swatch dashed"></i>Раскрытое продолжение</span>
+      <span class="legend-item" data-hint="У узла есть скрытые соседи. Кнопка «+N» рядом с узлом разворачивает их, «−» сворачивает. Клик по самому узлу только показывает информацию."><i class="swatch ring"></i>Есть скрытые соседи (+N)</span>
     </div>
-    <input id="search" placeholder="Search method">
-    <div id="details"></div>
+    <div class="controls">
+      <div class="buttons">
+        <button id="expandAll" type="button">Развернуть всё</button>
+        <button id="collapseAll" type="button">Свернуть до цели</button>
+      </div>
+      <label><input type="checkbox" id="hideInfra"> Скрыть infra</label>
+      <label><input type="checkbox" id="hideLabels"> Скрыть подписи</label>
+    </div>
+    <input id="search" placeholder="Поиск метода">
+    <div id="details">Клик по узлу — информация о нём. Кнопка «+N» рядом с узлом разворачивает соседей, «−» сворачивает. Наведите курсор, чтобы увидеть FQCN и подсветить связи.</div>
   </aside>
-  <main><svg id="graph"></svg></main>
+  <main><svg id="graph"></svg><div id="tip"></div></main>
 </div>
 <script src="https://cdn.jsdelivr.net/npm/d3@7"></script>
 <script>
 const data = $json;
 const targetClass = data.target.includes("::") ? data.target.slice(0, data.target.lastIndexOf("::")) : null;
 document.getElementById("target").textContent = data.target;
-document.getElementById("nodeCount").textContent = data.nodes.length;
-document.getElementById("edgeCount").textContent = data.edges.length;
 
 const svg = d3.select("#graph");
 const root = svg.node();
@@ -84,65 +112,242 @@ addArrow("arrow-incoming", "#16a34a");
 addArrow("arrow-outgoing", "#dc2626");
 addArrow("arrow-internal", "#64748b");
 
-const links = data.edges.map(d => ({...d}));
+// --- data model -----------------------------------------------------------
 const nodes = data.nodes.map(d => ({...d}));
 const byId = new Map(nodes.map(n => [n.id, n]));
-links.forEach(l => { l.source = byId.get(l.visualFrom || l.from) || byId.get(l.from); l.target = byId.get(l.to); });
 
-const link = g.append("g").selectAll("line").data(links).join("line").attr("class", d => "link " + d.direction);
-const node = g.append("g").selectAll("g").data(nodes).join("g")
-  .attr("class", d => "node " + (d.id === data.target ? "target" : d.infrastructure ? "infra" : "app"))
-  .call(d3.drag()
-    .on("start", dragstarted)
-    .on("drag", dragged)
-    .on("end", dragended));
+// Undirected adjacency (real call from/to) drives expand/collapse and hover.
+const adj = new Map();
+function link2(a, b) { if (!adj.has(a)) adj.set(a, new Set()); adj.get(a).add(b); }
+data.edges.forEach(e => {
+  if (byId.has(e.from) && byId.has(e.to) && e.from !== e.to) { link2(e.from, e.to); link2(e.to, e.from); }
+});
 
-node.append("circle").attr("r", d => radius(d));
-node.append("text").attr("x", 0).attr("y", d => -(radius(d) + 8)).text(d => shortName(d.id));
-node.on("click", (_, d) => selectNode(d));
+// Aggregate multiple call sites between the same visual pair into one link.
+const linkMap = new Map();
+data.edges.forEach(e => {
+  const s = byId.has(e.visualFrom) ? e.visualFrom : e.from;
+  const t = e.to;
+  if (!byId.has(s) || !byId.has(t) || s === t) { return; }
+  const key = s + "|" + t;
+  let l = linkMap.get(key);
+  if (!l) { l = { a: s, b: t, direction: e.direction, count: 0 }; linkMap.set(key, l); }
+  l.count++;
+});
+const allLinks = [...linkMap.values()];
+allLinks.forEach(l => {
+  const bidir = linkMap.has(l.b + "|" + l.a);
+  l.curve = bidir ? (l.a < l.b ? 1 : -1) : 0; // opposite bows so a<->b don't overlap
+});
 
-const simulation = d3.forceSimulation(nodes)
-  .force("link", d3.forceLink(links).id(d => d.id).distance(105).strength(0.65))
+// --- view state ------------------------------------------------------------
+const expanded = new Set([data.target]); // nodes whose neighbours are shown
+let hideInfra = false;
+let hideLabels = false; // labels shown by default; the checkbox hides them
+let searchQuery = "";   // active search filter (empty = none)
+
+function shown(id) { return !hideInfra || !byId.get(id).infrastructure; }
+function neighbours(id) {
+  const set = adj.get(id) || new Set();
+  return hideInfra ? [...set].filter(shown) : [...set];
+}
+function computeVisible() {
+  const V = new Set();
+  if (shown(data.target)) { V.add(data.target); }
+  let changed = true;
+  while (changed) {
+    changed = false;
+    expanded.forEach(e => {
+      if (!V.has(e)) { return; }
+      neighbours(e).forEach(nb => { if (!V.has(nb)) { V.add(nb); changed = true; } });
+    });
+  }
+  [...expanded].forEach(e => { if (!V.has(e)) { expanded.delete(e); } }); // prune orphaned
+  return V;
+}
+function hiddenCount(id, V) {
+  let c = 0;
+  neighbours(id).forEach(nb => { if (!V.has(nb)) { c++; } });
+  return c;
+}
+
+const linkLayer = g.append("g");
+const nodeLayer = g.append("g");
+let linkSel = linkLayer.selectAll("path");
+let nodeSel = nodeLayer.selectAll("g.node");
+const drag = d3.drag().on("start", dragstarted).on("drag", dragged).on("end", dragended);
+
+const simulation = d3.forceSimulation()
+  .force("link", d3.forceLink().id(d => d.id).distance(105).strength(0.6))
   .force("charge", d3.forceManyBody().strength(-360))
   .force("center", d3.forceCenter(root.clientWidth / 2, root.clientHeight / 2))
-  .force("collide", d3.forceCollide(35))
-  .on("tick", () => {
-    link
-      .attr("x1", d => endpoint(d.source, d.target, radius(d.source) + 2).x)
-      .attr("y1", d => endpoint(d.source, d.target, radius(d.source) + 2).y)
-      .attr("x2", d => endpoint(d.target, d.source, radius(d.target) + 2 + arrowLength).x)
-      .attr("y2", d => endpoint(d.target, d.source, radius(d.target) + 2 + arrowLength).y)
-      .attr("marker-end", d => "url(#arrow-" + d.direction + ")");
-    node.attr("transform", d => "translate(" + d.x + "," + d.y + ")");
+  .force("collide", d3.forceCollide(38))
+  .on("tick", ticked);
+
+function redraw() {
+  const V = computeVisible();
+  const visNodes = nodes.filter(n => V.has(n.id));
+  // Hand d3.forceLink node object references (not id strings) so it never has
+  // to resolve — a stray string source/target throws "cannot create vx".
+  const visLinks = allLinks
+    .filter(l => V.has(l.a) && V.has(l.b))
+    .map(l => ({...l, source: byId.get(l.a), target: byId.get(l.b)}));
+
+  linkSel = linkLayer.selectAll("path").data(visLinks, d => d.a + "|" + d.b)
+    .join(enter => enter.append("path"));
+  linkSel.attr("class", d => "link " + d.direction).attr("marker-end", d => "url(#arrow-" + d.direction + ")");
+
+  nodeSel = nodeLayer.selectAll("g.node").data(visNodes, d => d.id).join(enter => {
+    const gEnter = enter.append("g").attr("class", nodeClass).call(drag);
+    gEnter.append("circle").attr("class", "ring").attr("r", d => radius(d) + 4);
+    gEnter.append("circle").attr("class", "core").attr("r", radius);
+    gEnter.append("text").attr("class", "lbl").attr("y", d => -(radius(d) + 8)).text(d => shortName(d.id));
+    const toggle = gEnter.append("g").attr("class", "toggle")
+      .attr("transform", d => "translate(" + (radius(d) + 9) + "," + (-(radius(d) + 2)) + ")")
+      .on("click", onToggle);
+    toggle.append("circle").attr("class", "toggle-bg").attr("r", 7.5);
+    toggle.append("text").attr("class", "toggle-lbl").attr("y", 3);
+    gEnter.on("click", onClick).on("mouseover", onOver).on("mousemove", onMove).on("mouseout", onOut);
+    return gEnter;
   });
+  // The "+N" / "−" button is the only expand/collapse affordance; a plain node
+  // click just selects (see onClick), so it can never wipe out the view.
+  const canExpand = d => hiddenCount(d.id, V) > 0;
+  const canCollapse = d => expanded.has(d.id) && hiddenCount(d.id, V) === 0 && neighbours(d.id).length > 0;
+  nodeSel.classed("expandable", canExpand);
+  nodeSel.select(".toggle")
+    .attr("display", d => (canExpand(d) || canCollapse(d)) ? null : "none")
+    .classed("collapse", canCollapse);
+  nodeSel.select(".toggle-lbl").text(d => canExpand(d) ? "+" + hiddenCount(d.id, V) : "−");
+  applyLabels();
+  applySearch();
+
+  // Spread denser graphs: stronger repulsion and longer links as the view grows.
+  // Set nodes() before links() so forceLink initialises against the live nodes.
+  const n = visNodes.length;
+  simulation.nodes(visNodes);
+  simulation.force("charge").strength(-360 - n * 4);
+  simulation.force("link").distance(105 + Math.min(n, 60)).links(visLinks);
+  simulation.force("collide").radius(38 + Math.min(n, 80) * 0.15);
+  simulation.alpha(0.6).restart();
+
+  document.getElementById("nodeCount").textContent = visNodes.length + " / " + nodes.length;
+  document.getElementById("edgeCount").textContent = visLinks.length;
+}
+
+// Labels shown by default; "Скрыть подписи" hides all but the target, and
+// hovering re-lights a node and its neighbours (see onOver).
+function applyLabels() {
+  nodeSel.classed("labeled", d => !hideLabels || d.id === data.target);
+}
+
+// Search dims everything except matches and their edges (same focus effect as
+// hover). Kept separate from click-selection so redraw/mouseout can restore it.
+function applySearch() {
+  const matches = d => searchQuery !== "" && d.id.toLowerCase().includes(searchQuery);
+  nodeSel.classed("match", matches);
+  if (searchQuery === "") {
+    nodeSel.classed("dim", false);
+    linkSel.classed("dim", false);
+    return;
+  }
+  const hits = new Set(nodes.filter(matches).map(n => n.id));
+  nodeSel.classed("dim", d => !hits.has(d.id));
+  linkSel.classed("dim", l => !(hits.has(l.a) || hits.has(l.b)));
+}
+
+function ticked() {
+  linkSel.attr("d", linkPath);
+  nodeSel.attr("transform", d => "translate(" + d.x + "," + d.y + ")");
+}
+
+// --- interaction -----------------------------------------------------------
+function onClick(event, d) { selectNode(d); } // plain click: info only, never collapse
+function onToggle(event, d) {
+  event.stopPropagation(); // don't also fire the node-body click
+  if (expanded.has(d.id) && hiddenCount(d.id, computeVisible()) === 0) { expanded.delete(d.id); }
+  else { expanded.add(d.id); }
+  selectNode(d);
+  redraw();
+}
+function onOver(event, d) {
+  showTip(event, d.id);
+  const nb = new Set(neighbours(d.id));
+  nodeSel.classed("dim", n => n.id !== d.id && !nb.has(n.id));
+  nodeSel.classed("labeled", n => n.id === d.id || nb.has(n.id));
+  linkSel.classed("dim", l => l.a !== d.id && l.b !== d.id).classed("hl", l => l.a === d.id || l.b === d.id);
+}
+function onMove(event) { moveTip(event); }
+function onOut() {
+  hideTip();
+  linkSel.classed("hl", false);
+  applyLabels();
+  applySearch(); // restore any active search focus (or clear if none)
+}
+
+const tip = document.getElementById("tip");
+function showTip(event, text) { tip.textContent = text; tip.style.display = "block"; moveTip(event); }
+function moveTip(event) { tip.style.left = (event.clientX + 14) + "px"; tip.style.top = (event.clientY + 14) + "px"; }
+function hideTip() { tip.style.display = "none"; }
 
 document.getElementById("search").addEventListener("input", event => {
-  const q = event.target.value.toLowerCase();
-  node.classed("selected", d => q !== "" && d.id.toLowerCase().includes(q));
+  searchQuery = event.target.value.toLowerCase().trim();
+  applySearch();
+});
+document.getElementById("expandAll").addEventListener("click", () => {
+  nodes.forEach(n => expanded.add(n.id));
+  redraw();
+});
+document.getElementById("collapseAll").addEventListener("click", () => {
+  expanded.clear();
+  expanded.add(data.target);
+  redraw();
+});
+document.getElementById("hideInfra").addEventListener("change", event => {
+  hideInfra = event.target.checked;
+  redraw();
+});
+document.getElementById("hideLabels").addEventListener("change", event => {
+  hideLabels = event.target.checked;
+  applyLabels();
 });
 
 function selectNode(d) {
-  node.classed("selected", n => n.id === d.id);
-  const incoming = links.filter(l => l.to === d.id).length;
-  const outgoing = links.filter(l => l.from === d.id).length;
+  nodeSel.classed("selected", n => n.id === d.id);
+  const incoming = data.edges.filter(e => e.to === d.id).length;
+  const outgoing = data.edges.filter(e => e.from === d.id).length;
+  const hidden = hiddenCount(d.id, computeVisible());
   document.getElementById("details").innerHTML =
-    "<strong>" + escapeHtml(d.id) + "</strong><br>" + escapeHtml(d.file) + ":" + d.line + "<br>Incoming: " + incoming + "<br>Outgoing: " + outgoing;
+    "<strong>" + escapeHtml(d.id) + "</strong><br>" + escapeHtml(d.file) + ":" + d.line +
+    "<br>Incoming: " + incoming + " &nbsp; Outgoing: " + outgoing +
+    (hidden ? "<br>Hidden neighbours: " + hidden + " (click node to expand)" : "");
 }
+
+// --- geometry / helpers ----------------------------------------------------
+function nodeClass(d) { return "node " + (d.id === data.target ? "target" : d.infrastructure ? "infra" : "app"); }
 function shortName(id) {
   const sep = id.lastIndexOf("::");
   if (sep === -1) { const parts = id.split("\\\\"); return parts[parts.length - 1]; }
   const cls = id.slice(0, sep);
   const method = id.slice(sep + 2);
-  if (cls === targetClass) { return method; }
-  const parts = cls.split("\\\\");
-  return parts[parts.length - 1] + "::" + method;
+  const shortCls = cls.split("\\\\").pop();
+  // A bare magic-method name ("__construct") is meaningless without its class,
+  // so always qualify those even for the target's own class.
+  if (cls === targetClass && !method.startsWith("__")) { return method; }
+  return shortCls + "::" + method;
 }
 function radius(d) { return d.id === data.target ? 9 : 6; }
-function endpoint(from, to, offset) {
-  const dx = to.x - from.x;
-  const dy = to.y - from.y;
-  const length = Math.sqrt(dx * dx + dy * dy) || 1;
-  return { x: from.x + dx / length * offset, y: from.y + dy / length * offset };
+function linkPath(d) {
+  const s = d.source, t = d.target;
+  const dx = t.x - s.x, dy = t.y - s.y;
+  const len = Math.sqrt(dx * dx + dy * dy) || 1;
+  const ux = dx / len, uy = dy / len;
+  const sx = s.x + ux * (radius(s) + 2), sy = s.y + uy * (radius(s) + 2);
+  const ex = t.x - ux * (radius(t) + 2 + arrowLength), ey = t.y - uy * (radius(t) + 2 + arrowLength);
+  if (!d.curve) { return "M" + sx + " " + sy + "L" + ex + " " + ey; }
+  const off = 24 * d.curve;
+  const cx = (sx + ex) / 2 - uy * off, cy = (sy + ey) / 2 + ux * off;
+  return "M" + sx + " " + sy + "Q" + cx + " " + cy + " " + ex + " " + ey;
 }
 function addArrow(id, color) {
   defs.append("marker")
@@ -162,6 +367,8 @@ function escapeHtml(s) {
 function dragstarted(event, d) { if (!event.active) simulation.alphaTarget(0.3).restart(); d.fx = d.x; d.fy = d.y; }
 function dragged(event, d) { d.fx = event.x; d.fy = event.y; }
 function dragended(event, d) { if (!event.active) simulation.alphaTarget(0); d.fx = null; d.fy = null; }
+
+redraw();
 </script>
 </body>
 </html>

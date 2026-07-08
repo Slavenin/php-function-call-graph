@@ -136,8 +136,10 @@ final class ProjectIndexer
                 continue;
             }
 
-            $resolutionKey = $record->calleeClass . '::' . strtolower($record->calleeMethod);
-            $callees = $methodResolutionCache[$resolutionKey] ??= $index->resolveMethods($record->calleeClass, $record->calleeMethod);
+            $resolutionKey = ($record->static ? 'static ' : '') . $record->calleeClass . '::' . strtolower($record->calleeMethod);
+            $callees = $methodResolutionCache[$resolutionKey] ??= ($record->static
+                ? array_filter([$index->resolveDirectMethod($record->calleeClass, $record->calleeMethod)])
+                : $index->resolveMethods($record->calleeClass, $record->calleeMethod));
             foreach ($callees as $callee) {
                 $visualFrom = null;
                 if ($record->visualFromClass !== null && $record->visualFromMethod !== null) {

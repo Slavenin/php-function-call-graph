@@ -40,9 +40,9 @@ find src -name '*.php' -print0 | xargs -0 -n1 php -l
 ```
 
 Full smoke test in a clean PHP 8.2 container (installs deps, lints, renders JSON against the
-fixture, prints it): `docker compose run --rm php`. Note `compose.yml` bind-mounts a
-machine-specific host path (`/home/max/projects/ekapusta`) as `/project:ro` — a real project
-to analyze, unrelated to the smoke test's fixture run.
+fixture, prints it): `docker compose run --rm php`. `compose.yml` has a commented-out
+`/project:ro` bind mount you can point at a real project to analyze manually; the smoke
+test's fixture run does not use it.
 
 `phpstan/phpstan` is a runtime dependency used as a library (see below), **not** a linter for
 this codebase; there is no `phpstan.neon` here.
@@ -68,8 +68,14 @@ this codebase; there is no `phpstan.neon` here.
      `collect($root, $allFiles, $filesToAnalyze, …)` takes the full file list as type-resolution
      context but only extracts calls from `$filesToAnalyze`. Records carry the callee's
      PHPStan-inferred type(s); `applyPhpStanCalls` then resolves each to concrete method id(s)
-     via `ProjectIndex::resolveMethods` (which follows parent classes, and fans out to
-     interface/parent implementors) and appends `CallSite`s to the caller `MethodInfo`.
+     and appends `CallSite`s to the caller `MethodInfo`. Resolution depends on dispatch kind:
+     virtual instance calls (`$obj->m()`) go through `ProjectIndex::resolveMethods`, which follows
+     parent classes **and fans out to interface/parent implementors**; non-polymorphic calls
+     (`static::`/`self::`/`parent::` and `new`, flagged `CallRecord::$static` by `StaticCallRule`/
+     `NewRule`) go through `resolveDirectMethod`, which walks only up the parent chain to the one
+     concrete target. This split is essential: without it a single `parent::__construct()` in an
+     abstract base fans an edge to *every* sibling subclass — e.g. one shared `RuntimeException`
+     base turned a 84-edge graph into 1538 edges of all-to-all exception mesh.
 
 3. **`Graph\CallGraphBuilder::build`** → `CallGraph`: one node per indexed method, one edge per
    call whose callee node exists. `CallGraph` maintains `in`/`out` adjacency lists.
@@ -112,9 +118,17 @@ full, correct rebuild.
 - **Real edges vs. visual chains**: every `GraphEdge`'s `from` is the *lexical* enclosing method
   (correct for reachability/BFS). A fluent chain `a()->b()->c()` would otherwise fork all calls
   off the enclosing method, so `MethodCallRule::visualPredecessor` records a `visualFrom` on each
-  chained call pointing at the *preceding* call's callee. The renderer (`HtmlRenderer.php`, the
-  `l.source = byId.get(l.visualFrom || l.from)` line) draws the source from `visualFrom` when set,
-  yielding a linear chain. `visualFrom` is purely cosmetic — slicing/traversal always uses `from`.
+  chained call pointing at the *preceding* call's callee. The renderer (`HtmlRenderer.php`,
+  `linkMap` aggregation: `const s = byId.has(e.visualFrom) ? e.visualFrom : e.from`) draws the
+  source from `visualFrom` when set, yielding a linear chain. `visualFrom` is purely cosmetic —
+  slicing/traversal always uses `from`.
+- **Interactive HTML is collapse-first**: the D3 page starts with only the target plus its direct
+  neighbours; every node with hidden neighbours shows a dashed ring + `+N` badge and toggles its
+  neighbours on click (`expanded` set + `computeVisible` fixpoint in `HtmlRenderer.php`). Adjacency
+  (`adj`) is undirected and drives both expansion and hover-highlight. Call sites between the same
+  visual pair are aggregated into one `linkMap` entry; a↔b pairs are detected there and drawn as
+  two opposite-bowing quadratic arcs (`linkPath` `curve`) so bidirectional edges don't overlap.
+  Hovering a node shows its full FQCN in `#tip` and dims all but its direct links.
 - **PHPStan parser hack**: in direct `FileAnalyser` mode PHPStan leaves method bodies empty, so
   `PhpStanCallCollector::useRichParser` swaps in the `currentPhpVersionRichParser` service via
   reflection to get expression nodes. The collector also honors the target project's

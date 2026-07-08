@@ -18,7 +18,7 @@ use PhpCallGraph\PhpStan\CallRecord;
  */
 final class IndexCache
 {
-    private const VERSION = 1;
+    private const VERSION = 2;
 
     private string $dir;
 
@@ -173,6 +173,7 @@ final class IndexCache
             'line' => $record->line,
             'visualFromClass' => $record->visualFromClass,
             'visualFromMethod' => $record->visualFromMethod,
+            'static' => $record->static,
         ];
     }
 
@@ -188,6 +189,7 @@ final class IndexCache
             (int) $data['line'],
             $data['visualFromClass'] !== null ? (string) $data['visualFromClass'] : null,
             $data['visualFromMethod'] !== null ? (string) $data['visualFromMethod'] : null,
+            (bool) ($data['static'] ?? false),
         );
     }
 }

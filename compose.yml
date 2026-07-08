@@ -13,7 +13,8 @@ services:
       - .:/app
       - composer-cache:/tmp/composer-cache
       - callgraph-cache:/cache
-      - /home/max/projects/ekapusta:/project:ro
+      # To analyze your own project manually, mount it read-only here, e.g.:
+      # - /path/to/your/php-project:/project:ro
     environment:
       COMPOSER_CACHE_DIR: /tmp/composer-cache
       # Persist the per-file analysis cache on a named volume so it survives
