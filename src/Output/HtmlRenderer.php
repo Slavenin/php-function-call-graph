@@ -49,6 +49,10 @@ svg { width: 100%; height: 100%; display: block; }
 .node.expandable .ring { opacity: 1; }
 .node .lbl { font-size: 9px; text-anchor: middle; paint-order: stroke; stroke: #fff; stroke-width: 2.5px; stroke-linejoin: round; opacity: 0; pointer-events: none; }
 .node.labeled .lbl { opacity: 1; }
+.node .lbl-cls { fill: #64748b; }
+.node .lbl-sep { fill: #94a3b8; }
+.node .lbl-mth { fill: #0f172a; font-weight: bold; }
+.node .lbl-ret { fill: #0d9488; font-style: italic; }
 .node .toggle { cursor: pointer; }
 .node .toggle-bg { fill: #f59e0b; stroke: #fff; stroke-width: 1.5px; }
 .node .toggle.collapse .toggle-bg { fill: #64748b; }
@@ -151,17 +155,22 @@ function neighbours(id) {
   const set = adj.get(id) || new Set();
   return hideInfra ? [...set].filter(shown) : [...set];
 }
-function computeVisible() {
+// Visible set for a given expanded-set (pure; used to probe what a collapse hides).
+function visibleFrom(expandedSet) {
   const V = new Set();
   if (shown(data.target)) { V.add(data.target); }
   let changed = true;
   while (changed) {
     changed = false;
-    expanded.forEach(e => {
+    expandedSet.forEach(e => {
       if (!V.has(e)) { return; }
       neighbours(e).forEach(nb => { if (!V.has(nb)) { V.add(nb); changed = true; } });
     });
   }
+  return V;
+}
+function computeVisible() {
+  const V = visibleFrom(expanded);
   [...expanded].forEach(e => { if (!V.has(e)) { expanded.delete(e); } }); // prune orphaned
   return V;
 }
@@ -201,7 +210,7 @@ function redraw() {
     const gEnter = enter.append("g").attr("class", nodeClass).call(drag);
     gEnter.append("circle").attr("class", "ring").attr("r", d => radius(d) + 4);
     gEnter.append("circle").attr("class", "core").attr("r", radius);
-    gEnter.append("text").attr("class", "lbl").attr("y", d => -(radius(d) + 8)).text(d => shortName(d.id));
+    gEnter.append("text").attr("class", "lbl").attr("y", d => -(radius(d) + 8)).each(setLabel);
     const toggle = gEnter.append("g").attr("class", "toggle")
       .attr("transform", d => "translate(" + (radius(d) + 9) + "," + (-(radius(d) + 2)) + ")")
       .on("click", onToggle);
@@ -212,8 +221,15 @@ function redraw() {
   });
   // The "+N" / "−" button is the only expand/collapse affordance; a plain node
   // click just selects (see onClick), so it can never wipe out the view.
+  // Collapse "−" appears only when collapsing actually hides something, so pure
+  // leaves (whose neighbours stay anchored elsewhere) get no useless button.
   const canExpand = d => hiddenCount(d.id, V) > 0;
-  const canCollapse = d => expanded.has(d.id) && hiddenCount(d.id, V) === 0 && neighbours(d.id).length > 0;
+  const canCollapse = d => {
+    if (!expanded.has(d.id)) { return false; }
+    const probe = new Set(expanded);
+    probe.delete(d.id);
+    return visibleFrom(probe).size < V.size;
+  };
   nodeSel.classed("expandable", canExpand);
   nodeSel.select(".toggle")
     .attr("display", d => (canExpand(d) || canCollapse(d)) ? null : "none")
@@ -271,7 +287,7 @@ function onToggle(event, d) {
   redraw();
 }
 function onOver(event, d) {
-  showTip(event, d.id);
+  showTip(event, d.returnType ? d.id + " : " + d.returnType : d.id);
   const nb = new Set(neighbours(d.id));
   nodeSel.classed("dim", n => n.id !== d.id && !nb.has(n.id));
   nodeSel.classed("labeled", n => n.id === d.id || nb.has(n.id));
@@ -318,23 +334,39 @@ function selectNode(d) {
   const outgoing = data.edges.filter(e => e.from === d.id).length;
   const hidden = hiddenCount(d.id, computeVisible());
   document.getElementById("details").innerHTML =
-    "<strong>" + escapeHtml(d.id) + "</strong><br>" + escapeHtml(d.file) + ":" + d.line +
-    "<br>Incoming: " + incoming + " &nbsp; Outgoing: " + outgoing +
-    (hidden ? "<br>Hidden neighbours: " + hidden + " (click node to expand)" : "");
+    "<strong>" + escapeHtml(d.id) + "</strong>" +
+    (d.returnType ? "<br>Возвращает: <code>" + escapeHtml(d.returnType) + "</code>" : "") +
+    "<br>" + escapeHtml(d.file) + ":" + d.line +
+    "<br>Входящие: " + incoming + " &nbsp; Исходящие: " + outgoing +
+    (hidden ? "<br>Скрытых соседей: " + hidden + " (кнопка «+N» разворачивает)" : "");
 }
 
 // --- geometry / helpers ----------------------------------------------------
 function nodeClass(d) { return "node " + (d.id === data.target ? "target" : d.infrastructure ? "infra" : "app"); }
-function shortName(id) {
+function labelParts(id) {
   const sep = id.lastIndexOf("::");
-  if (sep === -1) { const parts = id.split("\\\\"); return parts[parts.length - 1]; }
+  if (sep === -1) { return { cls: null, method: id.split("\\\\").pop() }; }
   const cls = id.slice(0, sep);
   const method = id.slice(sep + 2);
-  const shortCls = cls.split("\\\\").pop();
   // A bare magic-method name ("__construct") is meaningless without its class,
   // so always qualify those even for the target's own class.
-  if (cls === targetClass && !method.startsWith("__")) { return method; }
-  return shortCls + "::" + method;
+  if (cls === targetClass && !method.startsWith("__")) { return { cls: null, method }; }
+  return { cls: cls.split("\\\\").pop(), method };
+}
+function shortType(t) { return t.replace(/[\\w\\\\]+/g, m => m.split("\\\\").pop()); }
+// Build the node label as coloured tspans: class (muted) :: method (bold) : type.
+function setLabel(d) {
+  const p = labelParts(d.id);
+  const t = d3.select(this);
+  t.selectAll("*").remove();
+  if (p.cls) {
+    t.append("tspan").attr("class", "lbl-cls").text(p.cls);
+    t.append("tspan").attr("class", "lbl-sep").text("::");
+  }
+  t.append("tspan").attr("class", "lbl-mth").text(p.method);
+  if (d.returnType && d.returnType !== "void") {
+    t.append("tspan").attr("class", "lbl-ret").text(": " + shortType(d.returnType));
+  }
 }
 function radius(d) { return d.id === data.target ? 9 : 6; }
 function linkPath(d) {

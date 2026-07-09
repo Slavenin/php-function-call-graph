@@ -18,6 +18,7 @@ final class JsonRenderer
                 'file' => $node->file,
                 'line' => $node->line,
                 'infrastructure' => $node->infrastructure,
+                'returnType' => $node->returnType,
             ], array_values($slice->nodes)),
             'edges' => array_map(static fn ($edge): array => [
                 'from' => $edge->from,
