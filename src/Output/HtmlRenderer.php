@@ -34,6 +34,14 @@ h1 { font-size: 16px; line-height: 1.25; margin: 0 0 12px; }
 .swatch { width: 22px; height: 3px; display: inline-block; border-radius: 2px; }
 .swatch.dashed { background: repeating-linear-gradient(90deg, #64748b 0 7px, transparent 7px 11px); }
 .swatch.ring { width: 14px; height: 14px; border-radius: 50%; background: transparent; border: 1.5px dashed #f59e0b; }
+.swatch.dot { width: 12px; height: 12px; border-radius: 50%; }
+.swatch.hollow { width: 12px; height: 12px; border-radius: 50%; background: #fff; border: 2px solid #64748b; }
+#nsLegend { max-height: 240px; overflow: auto; }
+#nsLegend .legend-item { display: flex; align-items: flex-start; gap: 7px; width: auto; cursor: pointer; white-space: normal; word-break: break-all; line-height: 1.3; padding: 2px 4px; margin: 0 -4px; border-radius: 4px; }
+#nsLegend .legend-item:hover { background: #f1f5f9; }
+#nsLegend .legend-item.active { background: #e0e7ff; font-weight: bold; }
+#nsLegend .legend-item .swatch.dot { flex: 0 0 auto; margin-top: 2px; }
+#nsLegend .legend-item:hover::after { content: none; }
 #search { width: 100%; box-sizing: border-box; padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 6px; }
 .controls input[type=checkbox] { margin: 0; flex: 0 0 auto; }
 .controls { display: flex; flex-direction: column; gap: 7px; margin: 10px 0; }
@@ -44,15 +52,13 @@ button { padding: 7px 10px; border: 1px solid #cbd5e1; border-radius: 6px; backg
 button:hover { background: #f1f5f9; }
 svg { width: 100%; height: 100%; display: block; }
 .node { cursor: pointer; }
-.node .core { stroke: #fff; stroke-width: 2px; }
 .node .ring { fill: none; stroke: #f59e0b; stroke-width: 1.5px; stroke-dasharray: 2 3; opacity: 0; }
 .node.expandable .ring { opacity: 1; }
 .node .lbl { font-size: 9px; text-anchor: middle; paint-order: stroke; stroke: #fff; stroke-width: 2.5px; stroke-linejoin: round; opacity: 0; pointer-events: none; }
 .node.labeled .lbl { opacity: 1; }
-.node .lbl-cls { fill: #64748b; }
 .node .lbl-sep { fill: #94a3b8; }
 .node .lbl-mth { fill: #0f172a; font-weight: bold; }
-.node .lbl-ret { fill: #0d9488; font-style: italic; }
+.node .lbl-ret { font-style: italic; }
 .node .toggle { cursor: pointer; }
 .node .toggle-bg { fill: #f59e0b; stroke: #fff; stroke-width: 1.5px; }
 .node .toggle.collapse .toggle-bg { fill: #64748b; }
@@ -64,10 +70,7 @@ svg { width: 100%; height: 100%; display: block; }
 .link.internal { stroke: #64748b; stroke-dasharray: 5 4; }
 .link.dim { opacity: 0.22; }
 .link.hl { stroke-width: 3px; }
-.target .core { fill: #d97706; }
-.infra .core { fill: #94a3b8; }
-.app .core { fill: #2563eb; }
-.selected .core, .match .core { stroke: #111827; stroke-width: 3px; }
+.selected .core, .match .core { stroke: #111827 !important; stroke-width: 3px !important; }
 #details { margin-top: 16px; font-size: 13px; word-break: break-word; }
 #tip { position: fixed; display: none; z-index: 20; pointer-events: none; max-width: 460px; padding: 6px 9px; border-radius: 6px; background: #111827; color: #f8fafc; font-size: 12px; line-height: 1.35; box-shadow: 0 8px 24px rgba(15,23,42,.28); word-break: break-all; }
 @media (max-width: 760px) { aside { right: 12px; width: auto; } }
@@ -85,7 +88,9 @@ svg { width: 100%; height: 100%; display: block; }
       <span class="legend-item" data-hint="Метод или функция, вызываемая напрямую из целевого метода."><i class="swatch" style="background:#dc2626"></i>Исходящие из цели</span>
       <span class="legend-item" data-hint="Продолжение внутри раскрытого среза: не прямой вызов к цели или из неё, а следующий шаг после входящего/исходящего узла."><i class="swatch dashed"></i>Раскрытое продолжение</span>
       <span class="legend-item" data-hint="У узла есть скрытые соседи. Кнопка «+N» рядом с узлом разворачивает их, «−» сворачивает. Клик по самому узлу только показывает информацию."><i class="swatch ring"></i>Есть скрытые соседи (+N)</span>
+      <span class="legend-item" data-hint="Залитый кружок — метод приложения. Полый — инфраструктура/vendor (граница). Толстое тёмное кольцо — целевой метод. Цвет во всех случаях = неймспейс."><i class="swatch hollow"></i>Полый = infra, кольцо = цель</span>
     </div>
+    <div id="nsLegend" class="legend"></div>
     <div class="controls">
       <div class="buttons">
         <button id="expandAll" type="button">Развернуть всё</button>
@@ -119,6 +124,61 @@ addArrow("arrow-internal", "#64748b");
 // --- data model -----------------------------------------------------------
 const nodes = data.nodes.map(d => ({...d}));
 const byId = new Map(nodes.map(n => [n.id, n]));
+
+// --- namespace colours -----------------------------------------------------
+// Each namespace present in the graph gets a distinct colour. Slots are ordered
+// by a name hash (so the assignment is name-derived and deterministic) but hues
+// are then spread evenly around the wheel, which guarantees no two namespaces
+// land on near-identical colours the way a raw hash->hue would. The colour tints
+// the node fill, the class part of the label, and object return types.
+const NEUTRAL = "#94a3b8"; // free functions, builtins, no namespace
+function namespaceOf(id) {
+  const sep = id.lastIndexOf("::");
+  if (sep === -1) { return null; } // free function
+  const cls = id.slice(0, sep);
+  const p = cls.lastIndexOf("\\\\");
+  return p === -1 ? "" : cls.slice(0, p);
+}
+function typeNamespace(t) {
+  if (!t) { return null; }
+  const first = t.replace(/^\\?/, "").split(/[|&<>() ,]/)[0];
+  if (!first || !first.includes("\\\\")) { return null; }
+  return first.slice(0, first.lastIndexOf("\\\\"));
+}
+function hashCode(s) {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return h >>> 0;
+}
+const nsList = [...new Set(nodes.map(n => namespaceOf(n.id)).filter(ns => ns !== null))].sort();
+const nsColorMap = new Map();
+(function assignNsColours() {
+  const ordered = [...nsList].sort((a, b) => hashCode(a) - hashCode(b));
+  const n = Math.max(ordered.length, 1);
+  ordered.forEach((ns, i) => {
+    const hue = Math.round((i * 360) / n);
+    const sat = 68 - (i % 3) * 8;   // 68/60/52 — vary so equal-hue rounding still differs
+    const light = 40 + (i % 2) * 8; // 40/48 — alternate to separate neighbours
+    nsColorMap.set(ns, "hsl(" + hue + ", " + sat + "%, " + light + "%)");
+  });
+})();
+// Namespaces not present as nodes (e.g. a return type from a vendor package)
+// fall back to a raw name hash so they still get a stable colour.
+function nsColorHash(ns) {
+  const h = hashCode(ns);
+  return "hsl(" + (h % 360) + ", " + (60 + Math.floor(h / 360) % 20) + "%, " + (44 + Math.floor(h / 7200) % 10) + "%)";
+}
+function nsColor(ns) {
+  if (ns === null || ns === undefined) { return NEUTRAL; }
+  return nsColorMap.has(ns) ? nsColorMap.get(ns) : nsColorHash(ns);
+}
+function nodeColor(d) { return nsColor(namespaceOf(d.id)); }
+function fillColor(d) { return (d.infrastructure && d.id !== data.target) ? "#ffffff" : nodeColor(d); }
+function strokeColor(d) {
+  if (d.id === data.target) { return "#111827"; }
+  if (d.infrastructure) { return nodeColor(d); }
+  return "#ffffff";
+}
 
 // Undirected adjacency (real call from/to) drives expand/collapse and hover.
 const adj = new Map();
@@ -209,7 +269,9 @@ function redraw() {
   nodeSel = nodeLayer.selectAll("g.node").data(visNodes, d => d.id).join(enter => {
     const gEnter = enter.append("g").attr("class", nodeClass).call(drag);
     gEnter.append("circle").attr("class", "ring").attr("r", d => radius(d) + 4);
-    gEnter.append("circle").attr("class", "core").attr("r", radius);
+    gEnter.append("circle").attr("class", "core").attr("r", radius)
+      .attr("fill", fillColor).attr("stroke", strokeColor)
+      .attr("stroke-width", d => d.id === data.target ? 3 : 2);
     gEnter.append("text").attr("class", "lbl").attr("y", d => -(radius(d) + 8)).each(setLabel);
     const toggle = gEnter.append("g").attr("class", "toggle")
       .attr("transform", d => "translate(" + (radius(d) + 9) + "," + (-(radius(d) + 2)) + ")")
@@ -308,6 +370,7 @@ function hideTip() { tip.style.display = "none"; }
 
 document.getElementById("search").addEventListener("input", event => {
   searchQuery = event.target.value.toLowerCase().trim();
+  document.querySelectorAll("#nsLegend .legend-item.active").forEach(el => el.classList.remove("active"));
   applySearch();
 });
 document.getElementById("expandAll").addEventListener("click", () => {
@@ -360,12 +423,12 @@ function setLabel(d) {
   const t = d3.select(this);
   t.selectAll("*").remove();
   if (p.cls) {
-    t.append("tspan").attr("class", "lbl-cls").text(p.cls);
+    t.append("tspan").attr("class", "lbl-cls").attr("fill", nodeColor(d)).text(p.cls);
     t.append("tspan").attr("class", "lbl-sep").text("::");
   }
   t.append("tspan").attr("class", "lbl-mth").text(p.method);
   if (d.returnType && d.returnType !== "void") {
-    t.append("tspan").attr("class", "lbl-ret").text(": " + shortType(d.returnType));
+    t.append("tspan").attr("class", "lbl-ret").attr("fill", nsColor(typeNamespace(d.returnType))).text(": " + shortType(d.returnType));
   }
 }
 function radius(d) { return d.id === data.target ? 9 : 6; }
@@ -399,6 +462,28 @@ function escapeHtml(s) {
 function dragstarted(event, d) { if (!event.active) simulation.alphaTarget(0.3).restart(); d.fx = d.x; d.fy = d.y; }
 function dragged(event, d) { d.fx = event.x; d.fy = event.y; }
 function dragended(event, d) { if (!event.active) simulation.alphaTarget(0); d.fx = null; d.fy = null; }
+
+// Namespace colour legend (only namespaces actually present as nodes),
+// showing the full namespace so it is clear what each colour maps to.
+(function buildNsLegend() {
+  const box = document.getElementById("nsLegend");
+  nsList.forEach(ns => {
+    const item = document.createElement("span");
+    item.className = "legend-item";
+    item.innerHTML = '<i class="swatch dot" style="background:' + nsColor(ns) + '"></i><span>' + escapeHtml(ns || "(global)") + '</span>';
+    // Click a namespace to filter the graph by it (toggles off if already active).
+    item.addEventListener("click", () => {
+      const active = searchQuery === ns.toLowerCase();
+      const search = document.getElementById("search");
+      search.value = active ? "" : ns;
+      searchQuery = active ? "" : ns.toLowerCase();
+      box.querySelectorAll(".legend-item").forEach(el => el.classList.remove("active"));
+      if (!active) { item.classList.add("active"); }
+      applySearch();
+    });
+    box.appendChild(item);
+  });
+})();
 
 redraw();
 </script>
