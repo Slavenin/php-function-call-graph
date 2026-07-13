@@ -41,6 +41,8 @@ h1 { font-size: 16px; line-height: 1.25; margin: 0 0 12px; }
 #nsLegend .legend-item:hover { background: #f1f5f9; }
 #nsLegend .legend-item.active { background: #e0e7ff; font-weight: bold; }
 #nsLegend .legend-item .swatch.dot { flex: 0 0 auto; margin-top: 2px; }
+#nsLegend .ns-name { flex: 1; }
+#nsLegend .ns-count { flex: 0 0 auto; color: #64748b; font-variant-numeric: tabular-nums; }
 #nsLegend .legend-item:hover::after { content: none; }
 #search { width: 100%; box-sizing: border-box; padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 6px; }
 .controls input[type=checkbox] { margin: 0; flex: 0 0 auto; }
@@ -126,11 +128,11 @@ const nodes = data.nodes.map(d => ({...d}));
 const byId = new Map(nodes.map(n => [n.id, n]));
 
 // --- namespace colours -----------------------------------------------------
-// Each namespace present in the graph gets a distinct colour. Slots are ordered
-// by a name hash (so the assignment is name-derived and deterministic) but hues
-// are then spread evenly around the wheel, which guarantees no two namespaces
-// land on near-identical colours the way a raw hash->hue would. The colour tints
-// the node fill, the class part of the label, and object return types.
+// Colour is a pure function of the namespace name (FNV-1a hash), so a namespace
+// is always the same colour regardless of which call branch it appears in. To
+// avoid the near-identical hues a raw hash->hue would produce, the hash is spread
+// across a 3D HSL space (independent hue/saturation/lightness digits). The colour
+// tints the node fill, the class part of the label, and object return types.
 const NEUTRAL = "#94a3b8"; // free functions, builtins, no namespace
 function namespaceOf(id) {
   const sep = id.lastIndexOf("::");
@@ -150,28 +152,23 @@ function hashCode(s) {
   for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
   return h >>> 0;
 }
-const nsList = [...new Set(nodes.map(n => namespaceOf(n.id)).filter(ns => ns !== null))].sort();
-const nsColorMap = new Map();
-(function assignNsColours() {
-  const ordered = [...nsList].sort((a, b) => hashCode(a) - hashCode(b));
-  const n = Math.max(ordered.length, 1);
-  ordered.forEach((ns, i) => {
-    const hue = Math.round((i * 360) / n);
-    const sat = 68 - (i % 3) * 8;   // 68/60/52 — vary so equal-hue rounding still differs
-    const light = 40 + (i % 2) * 8; // 40/48 — alternate to separate neighbours
-    nsColorMap.set(ns, "hsl(" + hue + ", " + sat + "%, " + light + "%)");
-  });
-})();
-// Namespaces not present as nodes (e.g. a return type from a vendor package)
-// fall back to a raw name hash so they still get a stable colour.
-function nsColorHash(ns) {
-  const h = hashCode(ns);
-  return "hsl(" + (h % 360) + ", " + (60 + Math.floor(h / 360) % 20) + "%, " + (44 + Math.floor(h / 7200) % 10) + "%)";
-}
+// Quantised HSL: hue snaps to one of 20 buckets, with 3 saturation and 4
+// lightness steps. Bucketing avoids the confusing "almost identical" hues a
+// continuous hash->hue produces — two namespaces are either clearly a different
+// hue or clearly a different shade, never a 2° near-miss.
+const NS_SATS = [50, 66, 82];
+const NS_LIGHTS = [40, 48, 56, 62];
 function nsColor(ns) {
   if (ns === null || ns === undefined) { return NEUTRAL; }
-  return nsColorMap.has(ns) ? nsColorMap.get(ns) : nsColorHash(ns);
+  const h = hashCode(ns);
+  const hue = (h % 20) * 18;
+  const sat = NS_SATS[Math.floor(h / 20) % 3];
+  const light = NS_LIGHTS[Math.floor(h / 60) % 4];
+  return "hsl(" + hue + ", " + sat + "%, " + light + "%)";
 }
+const nsCount = new Map();
+nodes.forEach(n => { const ns = namespaceOf(n.id); if (ns !== null) { nsCount.set(ns, (nsCount.get(ns) || 0) + 1); } });
+const nsList = [...nsCount.keys()].sort((a, b) => nsCount.get(b) - nsCount.get(a) || a.localeCompare(b));
 function nodeColor(d) { return nsColor(namespaceOf(d.id)); }
 function fillColor(d) { return (d.infrastructure && d.id !== data.target) ? "#ffffff" : nodeColor(d); }
 function strokeColor(d) {
@@ -470,7 +467,7 @@ function dragended(event, d) { if (!event.active) simulation.alphaTarget(0); d.f
   nsList.forEach(ns => {
     const item = document.createElement("span");
     item.className = "legend-item";
-    item.innerHTML = '<i class="swatch dot" style="background:' + nsColor(ns) + '"></i><span>' + escapeHtml(ns || "(global)") + '</span>';
+    item.innerHTML = '<i class="swatch dot" style="background:' + nsColor(ns) + '"></i><span class="ns-name">' + escapeHtml(ns || "(global)") + '</span><span class="ns-count">' + nsCount.get(ns) + '</span>';
     // Click a namespace to filter the graph by it (toggles off if already active).
     item.addEventListener("click", () => {
       const active = searchQuery === ns.toLowerCase();
