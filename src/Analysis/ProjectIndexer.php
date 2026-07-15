@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace PhpCallGraph\Analysis;
 
 use PhpCallGraph\Cache\IndexCache;
+use PhpCallGraph\PhpStan\AncestryStorage;
 use PhpCallGraph\PhpStan\CallRecord;
 use PhpCallGraph\PhpStan\PhpStanCallCollector;
 use PhpCallGraph\Support\PhpName;
@@ -84,6 +85,11 @@ final class ProjectIndexer
         $freshRecords = [];
         if ($toAnalyze !== []) {
             $freshRecords = (new PhpStanCallCollector())->collect($projectRoot, $files, $toAnalyze, $progress);
+            foreach (AncestryStorage::all() as $className => $ancestors) {
+                if (isset($index->classes[$className])) {
+                    $index->classes[$className]->ancestors = $ancestors;
+                }
+            }
         } else {
             $progress?->__invoke('message', ['message' => 'All files served from cache; skipping PHPStan pass']);
         }
@@ -140,6 +146,21 @@ final class ProjectIndexer
             $callees = $methodResolutionCache[$resolutionKey] ??= ($record->static
                 ? array_filter([$index->resolveDirectMethod($record->calleeClass, $record->calleeMethod)])
                 : $index->resolveMethods($record->calleeClass, $record->calleeMethod));
+
+            // Narrow a polymorphic fan-out to the implementor(s) whose signature
+            // actually accepts this call site's arguments. Kept conservative: if
+            // the filter would eliminate every candidate (e.g. our signature data
+            // is incomplete), fall back to the full set rather than drop the edge.
+            if (!$record->static && $record->argCount !== null && count($callees) > 1) {
+                $filtered = array_values(array_filter(
+                    $callees,
+                    static fn (string $id): bool => $index->signatureAccepts($id, $record->argCount, $record->argTypes),
+                ));
+                if ($filtered !== []) {
+                    $callees = $filtered;
+                }
+            }
+
             foreach ($callees as $callee) {
                 $visualFrom = null;
                 if ($record->visualFromClass !== null && $record->visualFromMethod !== null) {
@@ -289,6 +310,7 @@ final class ProjectIndexer
                         $this->isInfrastructure($className, $file, $projectRoot),
                         PhpName::typeToString($member->returnType, $className),
                     );
+                    $this->applyParameterSignature($methodInfo, $member->params, $className);
                     $index->addMethod($methodInfo);
                     $collectedMethods[] = $methodInfo;
                 }
@@ -535,6 +557,36 @@ final class ProjectIndexer
         }
 
         return is_string($node) ? $node : null;
+    }
+
+    /**
+     * Record parameter types (FQCN, null for builtin/untyped), the minimum
+     * required argument count, and whether the method is variadic — the raw
+     * material {@see ProjectIndex::signatureAccepts} uses to decide whether a
+     * given call site's arguments fit this method.
+     *
+     * @param array<int, Node\Param> $params
+     */
+    private function applyParameterSignature(MethodInfo $method, array $params, string $className): void
+    {
+        $optionalSeen = false;
+        foreach ($params as $param) {
+            $type = PhpName::typeToString($param->type, $className);
+            $method->paramTypes[] = ($type === null || PhpName::isBuiltin($type)) ? null : $type;
+
+            if ($param->variadic) {
+                $method->variadic = true;
+                break;
+            }
+
+            if ($param->default !== null) {
+                $optionalSeen = true;
+            }
+
+            if (!$optionalSeen) {
+                ++$method->minArgs;
+            }
+        }
     }
 
     private function collectConstructorProperties(ClassInfo $classInfo, Stmt\ClassMethod $constructor, string $className): void

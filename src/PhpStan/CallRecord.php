@@ -19,6 +19,15 @@ final readonly class CallRecord
         // calls resolve to one concrete target and must NOT fan out to sibling
         // implementors the way virtual instance calls do.
         public bool $static = false,
+        // Call-site argument shape, used to narrow a virtual call's fan-out to
+        // implementors whose signature accepts these arguments. $argCount is
+        // null when the arguments can't be matched positionally (spread/named/
+        // first-class-callable), which disables the narrowing for this call.
+        public ?int $argCount = null,
+        // Per-position candidate class names of each argument (empty list at a
+        // position means a scalar/unknown value that can't discriminate).
+        /** @var list<list<string>> */
+        public array $argTypes = [],
     ) {
     }
 }

@@ -26,6 +26,7 @@ final class PhpStanCallCollector
         }
 
         CallStorage::reset();
+        AncestryStorage::reset();
 
         $containerFactory = new ContainerFactory($projectRoot);
         $container = $containerFactory->create(
@@ -53,6 +54,7 @@ final class PhpStanCallCollector
             new StaticCallRule(),
             new NewRule(),
             new FunctionCallRule(),
+            new ClassAncestryRule(),
         ]);
         $collectorRegistry = new CollectorRegistry([]);
         $analysedFiles = array_fill_keys($files, true);

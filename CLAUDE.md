@@ -63,12 +63,12 @@ this codebase; there is no `phpstan.neon` here.
      `ClassInfo`/`MethodInfo` (so they can be cached).
    - *Calls* (`PhpStan\PhpStanCallCollector::collect` + `applyPhpStanCalls`): **PHPStan is the
      active call-resolution engine.** It boots a PHPStan container and runs `FileAnalyser` over
-     the files needing analysis with four custom `Rule`s (`MethodCallRule`, `StaticCallRule`,
-     `NewRule`, `FunctionCallRule`) that push `CallRecord`s into the static `CallStorage`.
-     `collect($root, $allFiles, $filesToAnalyze, …)` takes the full file list as type-resolution
-     context but only extracts calls from `$filesToAnalyze`. Records carry the callee's
-     PHPStan-inferred type(s); `applyPhpStanCalls` then resolves each to concrete method id(s)
-     and appends `CallSite`s to the caller `MethodInfo`. Resolution depends on dispatch kind:
+     the files needing analysis with five custom `Rule`s (`MethodCallRule`, `StaticCallRule`,
+     `NewRule`, `FunctionCallRule`, `ClassAncestryRule`) that push into the static `CallStorage`/
+     `AncestryStorage`. `collect($root, $allFiles, $filesToAnalyze, …)` takes the full file list as
+     type-resolution context but only extracts calls from `$filesToAnalyze`. Records carry the
+     callee's PHPStan-inferred type(s); `applyPhpStanCalls` then resolves each to concrete method
+     id(s) and appends `CallSite`s to the caller `MethodInfo`. Resolution depends on dispatch kind:
      virtual instance calls (`$obj->m()`) go through `ProjectIndex::resolveMethods`, which follows
      parent classes **and fans out to interface/parent implementors**; non-polymorphic calls
      (`static::`/`self::`/`parent::` and `new`, flagged `CallRecord::$static` by `StaticCallRule`/
@@ -76,6 +76,26 @@ this codebase; there is no `phpstan.neon` here.
      concrete target. This split is essential: without it a single `parent::__construct()` in an
      abstract base fans an edge to *every* sibling subclass — e.g. one shared `RuntimeException`
      base turned a 84-edge graph into 1538 edges of all-to-all exception mesh.
+
+     Two refinements make the implementor fan-out both complete and precise:
+     - **Transitive implementor resolution via PHPStan ancestry.** The declaration pass only sees a
+       class's *direct* `extends`/`implements`. But a concrete class often reaches an interface only
+       through an intermediate base (e.g. `PaymaticoRepayment extends Repayment implements
+       RepaymentInterface`, where `chargeFromCard` is declared on the *leaf*, not the interface).
+       `ClassAncestryRule` records each class's full transitive ancestry (parents + interfaces,
+       incl. vendor types PHPStan can see) into `ClassInfo::$ancestors`; `resolveImplementorMethods`
+       matches on it, so an interface call resolves to leaf implementors it couldn't reach before.
+     - **Signature-based narrowing.** Fanning out a virtual call to *every* implementor of an
+       interface over-approximates: `$repayment->chargeFromCard(...)` where `$repayment:
+       RepaymentInterface` would edge to every provider's repayment. `MethodCallRule` records the
+       call site's argument count + per-position argument types on the `CallRecord`; the declaration
+       pass records each method's parameter types/arity on `MethodInfo`. `applyPhpStanCalls` then
+       drops a candidate when `ProjectIndex::signatureAccepts` finds a *definite* mismatch (wrong
+       arity, or an argument whose indexed type isn't assignable to the parameter). It is
+       deliberately conservative — unknown/unindexed types keep the edge, and if the filter would
+       eliminate *every* candidate it falls back to the full set (better an extra edge than none).
+       This is what tells sibling implementations with divergent signatures apart (e.g. Paymatico's
+       4-arg `PaymaticoApiInterface` call vs Ecommpay's 5-arg one).
 
 3. **`Graph\CallGraphBuilder::build`** → `CallGraph`: one node per indexed method, one edge per
    call whose callee node exists. `CallGraph` maintains `in`/`out` adjacency lists.

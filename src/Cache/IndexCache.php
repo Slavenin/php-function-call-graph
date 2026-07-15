@@ -18,7 +18,7 @@ use PhpCallGraph\PhpStan\CallRecord;
  */
 final class IndexCache
 {
-    private const VERSION = 2;
+    private const VERSION = 4;
 
     private string $dir;
 
@@ -109,6 +109,7 @@ final class IndexCache
             'parent' => $class->parent,
             'abstractContract' => $class->abstractContract,
             'interfaces' => $class->interfaces,
+            'ancestors' => $class->ancestors,
             'properties' => $class->properties,
         ];
     }
@@ -126,6 +127,9 @@ final class IndexCache
         /** @var list<string> $interfaces */
         $interfaces = $data['interfaces'] ?? [];
         $class->interfaces = $interfaces;
+        /** @var list<string> $ancestors */
+        $ancestors = $data['ancestors'] ?? [];
+        $class->ancestors = $ancestors;
         /** @var array<string, string> $properties */
         $properties = $data['properties'] ?? [];
         $class->properties = $properties;
@@ -144,13 +148,16 @@ final class IndexCache
             'line' => $method->line,
             'infrastructure' => $method->infrastructure,
             'returnType' => $method->returnType,
+            'paramTypes' => $method->paramTypes,
+            'minArgs' => $method->minArgs,
+            'variadic' => $method->variadic,
         ];
     }
 
     /** @param array<string, mixed> $data */
     private function methodFromArray(array $data): MethodInfo
     {
-        return new MethodInfo(
+        $method = new MethodInfo(
             (string) $data['id'],
             $data['className'] !== null ? (string) $data['className'] : null,
             (string) $data['name'],
@@ -159,6 +166,13 @@ final class IndexCache
             (bool) $data['infrastructure'],
             $data['returnType'] !== null ? (string) $data['returnType'] : null,
         );
+        /** @var list<string|null> $paramTypes */
+        $paramTypes = $data['paramTypes'] ?? [];
+        $method->paramTypes = $paramTypes;
+        $method->minArgs = (int) ($data['minArgs'] ?? 0);
+        $method->variadic = (bool) ($data['variadic'] ?? false);
+
+        return $method;
     }
 
     /** @return array<string, mixed> */
@@ -174,6 +188,8 @@ final class IndexCache
             'visualFromClass' => $record->visualFromClass,
             'visualFromMethod' => $record->visualFromMethod,
             'static' => $record->static,
+            'argCount' => $record->argCount,
+            'argTypes' => $record->argTypes,
         ];
     }
 
@@ -190,6 +206,26 @@ final class IndexCache
             $data['visualFromClass'] !== null ? (string) $data['visualFromClass'] : null,
             $data['visualFromMethod'] !== null ? (string) $data['visualFromMethod'] : null,
             (bool) ($data['static'] ?? false),
+            isset($data['argCount']) ? (int) $data['argCount'] : null,
+            $this->argTypesFromArray($data['argTypes'] ?? []),
         );
+    }
+
+    /**
+     * @param mixed $raw
+     * @return list<list<string>>
+     */
+    private function argTypesFromArray($raw): array
+    {
+        if (!is_array($raw)) {
+            return [];
+        }
+
+        $positions = [];
+        foreach ($raw as $classNames) {
+            $positions[] = array_values(array_map(strval(...), is_array($classNames) ? $classNames : []));
+        }
+
+        return $positions;
     }
 }

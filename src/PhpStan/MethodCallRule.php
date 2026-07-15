@@ -33,6 +33,7 @@ final class MethodCallRule implements Rule
 
         $method = $node->name->toString();
         [$visualFromClass, $visualFromMethod] = $this->visualPredecessor($node->var, $scope);
+        [$argCount, $argTypes] = $this->arguments($node->args, $scope);
 
         foreach (TypeClassNames::get($scope->getType($node->var)) as $class) {
             CallStorage::add(new CallRecord(
@@ -44,10 +45,34 @@ final class MethodCallRule implements Rule
                 $node->getStartLine(),
                 $visualFromClass,
                 $visualFromMethod,
+                argCount: $argCount,
+                argTypes: $argTypes,
             ));
         }
 
         return [];
+    }
+
+    /**
+     * Positional argument shape for signature-based fan-out narrowing. Bails out
+     * (returns a null count) on spread, named, or first-class-callable argument
+     * lists, where positions can't be matched to parameters reliably.
+     *
+     * @param array<Node\Arg|Node\VariadicPlaceholder> $args
+     * @return array{0: int|null, 1: list<list<string>>}
+     */
+    private function arguments(array $args, Scope $scope): array
+    {
+        $types = [];
+        foreach ($args as $arg) {
+            if (!$arg instanceof Node\Arg || $arg->unpack || $arg->name !== null) {
+                return [null, []];
+            }
+
+            $types[] = TypeClassNames::get($scope->getType($arg->value));
+        }
+
+        return [count($args), $types];
     }
 
     /**

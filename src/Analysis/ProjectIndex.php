@@ -115,7 +115,11 @@ final class ProjectIndex
     {
         $resolved = [];
         foreach ($this->classes as $class) {
-            if (!in_array($interfaceOrParent, $class->interfaces, true) && $class->parent !== $interfaceOrParent) {
+            if (
+                !in_array($interfaceOrParent, $class->interfaces, true)
+                && $class->parent !== $interfaceOrParent
+                && !in_array($interfaceOrParent, $class->ancestors, true)
+            ) {
                 continue;
             }
 
@@ -126,6 +130,73 @@ final class ProjectIndex
         }
 
         return $resolved;
+    }
+
+    /**
+     * Whether $methodId could accept a call with the given argument shape.
+     * Conservative: returns true unless the signature is *definitely*
+     * incompatible (wrong arity, or a positional argument whose known concrete
+     * type can't be assigned to the corresponding parameter). Used to prune a
+     * virtual call's implementor fan-out down to the reachable target(s).
+     *
+     * @param list<list<string>> $argTypes per-position candidate class names
+     */
+    public function signatureAccepts(string $methodId, int $argCount, array $argTypes): bool
+    {
+        $method = $this->methods[$methodId] ?? null;
+        if ($method === null) {
+            return true;
+        }
+
+        $max = $method->variadic ? PHP_INT_MAX : count($method->paramTypes);
+        if ($argCount < $method->minArgs || $argCount > $max) {
+            return false;
+        }
+
+        $lastIndex = count($method->paramTypes) - 1;
+        foreach ($argTypes as $position => $classNames) {
+            if ($classNames === []) {
+                continue;
+            }
+
+            $paramType = $method->paramTypes[$position]
+                ?? ($method->variadic && $lastIndex >= 0 ? $method->paramTypes[$lastIndex] : null);
+            if ($paramType === null) {
+                continue;
+            }
+
+            $compatible = false;
+            foreach ($classNames as $argClass) {
+                if ($this->isAssignable($argClass, $paramType)) {
+                    $compatible = true;
+                    break;
+                }
+            }
+
+            if (!$compatible) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private function isAssignable(string $argClass, string $paramType): bool
+    {
+        if (strcasecmp($argClass, $paramType) === 0) {
+            return true;
+        }
+
+        $info = $this->classes[$argClass] ?? null;
+        if ($info === null) {
+            // Argument type not indexed (e.g. a vendor class we didn't scan):
+            // we can't disprove assignability, so keep the edge.
+            return true;
+        }
+
+        return in_array($paramType, $info->ancestors, true)
+            || $info->parent === $paramType
+            || in_array($paramType, $info->interfaces, true);
     }
 
     /** @return list<string> */
