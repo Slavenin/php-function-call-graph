@@ -84,7 +84,14 @@ final class ProjectIndexer
 
         $freshRecords = [];
         if ($toAnalyze !== []) {
-            $freshRecords = (new PhpStanCallCollector())->collect($projectRoot, $files, $toAnalyze, $progress);
+            $propertyTypesByClass = [];
+            foreach ($index->classes as $className => $class) {
+                if ($class->properties !== []) {
+                    $propertyTypesByClass[$className] = $class->properties;
+                }
+            }
+
+            $freshRecords = (new PhpStanCallCollector())->collect($projectRoot, $files, $toAnalyze, $propertyTypesByClass, $progress);
             foreach (AncestryStorage::all() as $className => $ancestors) {
                 if (isset($index->classes[$className])) {
                     $index->classes[$className]->ancestors = $ancestors;

@@ -18,7 +18,7 @@ use PhpCallGraph\PhpStan\CallRecord;
  */
 final class IndexCache
 {
-    private const VERSION = 4;
+    private const VERSION = 5;
 
     private string $dir;
 

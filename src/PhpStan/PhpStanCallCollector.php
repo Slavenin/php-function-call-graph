@@ -16,10 +16,11 @@ final class PhpStanCallCollector
     /**
      * @param list<string> $files All project files, used as the type-resolution context.
      * @param list<string> $filesToAnalyze Subset of $files to actually extract calls from (the rest are served from cache).
+     * @param array<string, array<string, string>> $propertyTypesByClass Types inferred from typed constructor parameters.
      * @param null|callable(string, array<string, mixed>): void $progress
      * @return CallRecord[]
      */
-    public function collect(string $projectRoot, array $files, array $filesToAnalyze, ?callable $progress = null): array
+    public function collect(string $projectRoot, array $files, array $filesToAnalyze, array $propertyTypesByClass = [], ?callable $progress = null): array
     {
         if ($filesToAnalyze === []) {
             return [];
@@ -50,7 +51,7 @@ final class PhpStanCallCollector
         $this->useRichParser($container, $fileAnalyser);
 
         $ruleRegistry = new SimpleRuleRegistry([
-            new MethodCallRule(),
+            new MethodCallRule($propertyTypesByClass),
             new StaticCallRule(),
             new NewRule(),
             new FunctionCallRule(),

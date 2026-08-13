@@ -15,6 +15,13 @@ use PhpParser\Node\Expr\StaticCall;
 /** @implements Rule<MethodCall> */
 final class MethodCallRule implements Rule
 {
+    /**
+     * @param array<string, array<string, string>> $propertyTypesByClass
+     */
+    public function __construct(private readonly array $propertyTypesByClass = [])
+    {
+    }
+
     public function getNodeType(): string
     {
         return MethodCall::class;
@@ -35,7 +42,15 @@ final class MethodCallRule implements Rule
         [$visualFromClass, $visualFromMethod] = $this->visualPredecessor($node->var, $scope);
         [$argCount, $argTypes] = $this->arguments($node->args, $scope);
 
-        foreach (TypeClassNames::get($scope->getType($node->var)) as $class) {
+        $classes = TypeClassNames::get($scope->getType($node->var));
+        if ($classes === []) {
+            $propertyType = $this->propertyTypeFromConstructor($node->var, $scope);
+            if ($propertyType !== null) {
+                $classes[] = $propertyType;
+            }
+        }
+
+        foreach ($classes as $class) {
             CallStorage::add(new CallRecord(
                 $caller,
                 $class,
@@ -51,6 +66,30 @@ final class MethodCallRule implements Rule
         }
 
         return [];
+    }
+
+    /**
+     * PHPStan can legitimately expose an untyped property as mixed even when
+     * it is assigned from a typed constructor parameter. ProjectIndexer has
+     * already collected that local, unambiguous assignment; use it only for
+     * `$this->property` as a fallback when PHPStan cannot provide a type.
+     */
+    private function propertyTypeFromConstructor(Expr $receiver, Scope $scope): ?string
+    {
+        if (!$receiver instanceof Expr\PropertyFetch || !$receiver->name instanceof Node\Identifier) {
+            return null;
+        }
+
+        if (!$receiver->var instanceof Expr\Variable || $receiver->var->name !== 'this') {
+            return null;
+        }
+
+        $class = $scope->getClassReflection()?->getName();
+        if ($class === null) {
+            return null;
+        }
+
+        return $this->propertyTypesByClass[$class][$receiver->name->toString()] ?? null;
     }
 
     /**
