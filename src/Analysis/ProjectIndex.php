@@ -15,6 +15,9 @@ final class ProjectIndex
     /** @var array<string, string> */
     public array $services = [];
 
+    /** @var array<string, array<string, true>>|null */
+    private ?array $implementors = null;
+
     /** @param array<string, string> $services */
     public function __construct(array $services = [])
     {
@@ -24,6 +27,18 @@ final class ProjectIndex
     public function addClass(ClassInfo $class): void
     {
         $this->classes[$class->name] = $class;
+        $this->implementors = null;
+    }
+
+    /** @param array<string, list<string>> $ancestry */
+    public function addAncestry(array $ancestry): void
+    {
+        foreach ($ancestry as $class => $ancestors) {
+            if (isset($this->classes[$class])) {
+                $this->classes[$class]->ancestors = $ancestors;
+            }
+        }
+        $this->implementors = null;
     }
 
     public function addMethod(MethodInfo $method): void
@@ -51,15 +66,16 @@ final class ProjectIndex
     public function resolveDirectMethod(string $className, string $method): ?string
     {
         $current = $className;
+        $method = strtolower($method);
         while ($current !== '') {
             $info = $this->classes[$current] ?? null;
             if ($info === null) {
                 return null;
             }
 
-            $methodInfo = $info->methods[strtolower($method)] ?? null;
+            $methodInfo = $info->methods[$method] ?? null;
             if ($methodInfo !== null) {
-                return $methodInfo->id;
+                return $methodInfo->abstract ? null : $methodInfo->id;
             }
 
             $current = $info->parent ?? '';
@@ -91,17 +107,25 @@ final class ProjectIndex
     public function resolveMethods(string $className, string $method): array
     {
         $current = $className;
+        $method = strtolower($method);
         while ($current !== '') {
             $info = $this->classes[$current] ?? null;
             if ($info === null) {
                 return $this->resolveImplementorMethods($className, $method);
             }
 
-            $methodInfo = $info->methods[strtolower($method)] ?? null;
+            $methodInfo = $info->methods[$method] ?? null;
             if ($methodInfo !== null) {
-                $implementors = $this->resolveImplementorMethods($className, $method);
+                if (!$info->abstractContract) {
+                    return [$methodInfo->id];
+                }
 
-                return $implementors !== [] && $info->abstractContract ? $implementors : [$methodInfo->id];
+                $implementors = $this->resolveImplementorMethods($className, $method);
+                if ($implementors !== []) {
+                    return $implementors;
+                }
+
+                return [$methodInfo->id];
             }
 
             $current = $info->parent ?? '';
@@ -113,23 +137,30 @@ final class ProjectIndex
     /** @return list<string> */
     private function resolveImplementorMethods(string $interfaceOrParent, string $method): array
     {
-        $resolved = [];
-        foreach ($this->classes as $class) {
-            if (
-                !in_array($interfaceOrParent, $class->interfaces, true)
-                && $class->parent !== $interfaceOrParent
-                && !in_array($interfaceOrParent, $class->ancestors, true)
-            ) {
-                continue;
-            }
-
-            $methodInfo = $class->methods[strtolower($method)] ?? null;
-            if ($methodInfo !== null) {
-                $resolved[] = $methodInfo->id;
+        if ($this->implementors === null) {
+            $this->implementors = [];
+            foreach ($this->classes as $class) {
+                if ($class->abstractContract) {
+                    continue;
+                }
+                foreach (array_merge($class->interfaces, $class->ancestors) as $ancestor) {
+                    $this->implementors[$ancestor][$class->name] = true;
+                }
+                if ($class->parent !== null) {
+                    $this->implementors[$class->parent][$class->name] = true;
+                }
             }
         }
 
-        return $resolved;
+        $resolved = [];
+        foreach ($this->implementors[$interfaceOrParent] ?? [] as $class => $_) {
+            $id = $this->resolveDirectMethod($class, $method);
+            if ($id !== null) {
+                $resolved[$id] = true;
+            }
+        }
+
+        return array_keys($resolved);
     }
 
     /**
@@ -205,8 +236,8 @@ final class ProjectIndex
         $method = str_contains($target, '::') ? substr($target, strrpos($target, '::') + 2) : $target;
         $matches = [];
 
-        foreach (array_keys($this->methods) as $id) {
-            if (str_ends_with(strtolower($id), '::' . strtolower($method))) {
+        foreach ($this->methods as $id => $candidate) {
+            if ($candidate->className !== null && strcasecmp($candidate->name, $method) === 0) {
                 $matches[] = $id;
             }
         }

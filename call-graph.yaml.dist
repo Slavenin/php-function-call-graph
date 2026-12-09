@@ -1,0 +1,25 @@
+format: sqlite
+out: var/graph/graph.sqlite
+vendor_depth: 1
+progress: false
+
+# project: ../application
+# app_containers:
+#   app: ../application/var/cache/dev/App_KernelDevDebugContainer.xml
+
+tests:
+  enabled: false
+  command: [php, vendor/bin/phpunit]
+  # For suites in other working directories, give command paths relative to
+  # each working directory or use {project_dir} in the command.
+  # suites:
+  #   unit:
+  #     command: [php, vendor/bin/phpunit, --testsuite, unit]
+  #   integration:
+  #     command: [php, vendor/bin/phpunit, --testsuite, integration]
+  #     timeout: 900
+  # changed_only: true
+  # watch: [config/*.yaml]
+  # partial: true
+  # publish_every: 10
+  # parallel: 2

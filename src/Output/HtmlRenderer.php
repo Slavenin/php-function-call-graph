@@ -12,480 +12,506 @@ final class HtmlRenderer
     {
         $json = (new JsonRenderer())->render($slice);
 
-        return <<<HTML
+        return str_replace('/* graph data */', $json, <<<'HTML'
 <!doctype html>
-<html lang="en">
+<html lang="ru">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PHP Call Graph</title>
 <style>
-html, body { margin: 0; height: 100%; font-family: Arial, sans-serif; color: #111827; background: #f8fafc; }
-#app { position: relative; height: 100%; }
-main { position: absolute; inset: 0; overflow: hidden; }
-aside { position: absolute; top: 12px; left: 12px; width: 288px; max-height: calc(100% - 24px); box-sizing: border-box; overflow: auto; padding: 14px 16px; background: #fff; border: 1px solid #d1d5db; border-radius: 10px; box-shadow: 0 8px 24px rgba(15,23,42,.12); z-index: 5; }
-h1 { font-size: 16px; line-height: 1.25; margin: 0 0 12px; }
-.metric { display: grid; grid-template-columns: auto 1fr; gap: 8px; font-size: 13px; margin: 8px 0; }
-.metric strong { text-align: right; word-break: break-all; }
-#target { font-size: 11px; }
-.legend { display: grid; gap: 8px; margin: 14px 0; font-size: 12px; }
-.legend-item { position: relative; display: inline-flex; align-items: center; gap: 7px; width: fit-content; cursor: help; }
-.legend-item:hover::after { content: attr(data-hint); position: absolute; left: 0; top: 22px; z-index: 10; width: 250px; padding: 8px 9px; border: 1px solid #cbd5e1; border-radius: 6px; background: #fff; color: #111827; box-shadow: 0 8px 24px rgba(15,23,42,.14); line-height: 1.35; }
-.swatch { width: 22px; height: 3px; display: inline-block; border-radius: 2px; }
-.swatch.dashed { background: repeating-linear-gradient(90deg, #64748b 0 7px, transparent 7px 11px); }
-.swatch.ring { width: 14px; height: 14px; border-radius: 50%; background: transparent; border: 1.5px dashed #f59e0b; }
-.swatch.dot { width: 12px; height: 12px; border-radius: 50%; }
-.swatch.hollow { width: 12px; height: 12px; border-radius: 50%; background: #fff; border: 2px solid #64748b; }
-#nsLegend { max-height: 240px; overflow: auto; }
-#nsLegend .legend-item { display: flex; align-items: flex-start; gap: 7px; width: auto; cursor: pointer; white-space: normal; word-break: break-all; line-height: 1.3; padding: 2px 4px; margin: 0 -4px; border-radius: 4px; }
-#nsLegend .legend-item:hover { background: #f1f5f9; }
-#nsLegend .legend-item.active { background: #e0e7ff; font-weight: bold; }
-#nsLegend .legend-item .swatch.dot { flex: 0 0 auto; margin-top: 2px; }
-#nsLegend .ns-name { flex: 1; }
-#nsLegend .ns-count { flex: 0 0 auto; color: #64748b; font-variant-numeric: tabular-nums; }
-#nsLegend .legend-item:hover::after { content: none; }
-#search { width: 100%; box-sizing: border-box; padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 6px; }
-.controls input[type=checkbox] { margin: 0; flex: 0 0 auto; }
-.controls { display: flex; flex-direction: column; gap: 7px; margin: 10px 0; }
-.controls .buttons { display: flex; gap: 6px; }
-.controls .buttons button { flex: 1; }
-.controls label { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; white-space: nowrap; cursor: pointer; }
-button { padding: 7px 10px; border: 1px solid #cbd5e1; border-radius: 6px; background: #fff; cursor: pointer; font-size: 12px; }
-button:hover { background: #f1f5f9; }
-svg { width: 100%; height: 100%; display: block; }
-.node { cursor: pointer; }
-.node .ring { fill: none; stroke: #f59e0b; stroke-width: 1.5px; stroke-dasharray: 2 3; opacity: 0; }
-.node.expandable .ring { opacity: 1; }
-.node .lbl { font-size: 9px; text-anchor: middle; paint-order: stroke; stroke: #fff; stroke-width: 2.5px; stroke-linejoin: round; opacity: 0; pointer-events: none; }
-.node.labeled .lbl { opacity: 1; }
-.node .lbl-sep { fill: #94a3b8; }
-.node .lbl-mth { fill: #0f172a; font-weight: bold; }
-.node .lbl-ret { font-style: italic; }
-.node .toggle { cursor: pointer; }
-.node .toggle-bg { fill: #f59e0b; stroke: #fff; stroke-width: 1.5px; }
-.node .toggle.collapse .toggle-bg { fill: #64748b; }
-.node .toggle-lbl { fill: #fff; font-size: 9px; font-weight: bold; text-anchor: middle; pointer-events: none; }
-.node.dim { opacity: 0.32; }
-.link { stroke-width: 1.8px; fill: none; }
-.link.incoming { stroke: #16a34a; }
-.link.outgoing { stroke: #dc2626; }
-.link.internal { stroke: #64748b; stroke-dasharray: 5 4; }
-.link.dim { opacity: 0.22; }
-.link.hl { stroke-width: 3px; }
-.selected .core, .match .core { stroke: #111827 !important; stroke-width: 3px !important; }
-#details { margin-top: 16px; font-size: 13px; word-break: break-word; }
-#tip { position: fixed; display: none; z-index: 20; pointer-events: none; max-width: 460px; padding: 6px 9px; border-radius: 6px; background: #111827; color: #f8fafc; font-size: 12px; line-height: 1.35; box-shadow: 0 8px 24px rgba(15,23,42,.28); word-break: break-all; }
-@media (max-width: 760px) { aside { right: 12px; width: auto; } }
+:root { color-scheme: light; font-family: system-ui, sans-serif; color: #17243b; background: #f5f7fb; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; min-height: 100dvh; }
+#app { display: grid; grid-template-columns: minmax(270px, 320px) minmax(0, 1fr); height: 100dvh; }
+aside { min-height: 0; padding: 18px; overflow: auto; background: #fff; border-right: 1px solid #dce5ef; z-index: 1; }
+h1 { margin: 0; font-size: 19px; }
+h2, legend { margin: 0 0 8px; padding: 0; font-weight: 650; font-size: 13px; }
+.metrics { display: flex; gap: 12px; margin: 5px 0 15px; color: #475569; font-size: 12px; }
+.metrics strong { color: #17243b; }
+#settings, #details { display: grid; gap: 9px; }
+#details { margin-top: 16px; padding-top: 13px; border-top: 1px solid #dce5ef; font-size: 13px; }
+#symbol { overflow-wrap: anywhere; }
+#metadata { color: #475569; white-space: pre-wrap; overflow-wrap: anywhere; }
+#edgeDetails { white-space: pre-wrap; overflow-wrap: anywhere; }
+button, select, input[type=search] { min-height: 32px; border: 1px solid #cbd5e1; border-radius: 6px; background: #fff; color: inherit; font: inherit; }
+button { padding: 5px 8px; cursor: pointer; }
+button:hover { background: #eff5fb; }
+button:disabled { opacity: .48; cursor: default; }
+button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid #2563eb; outline-offset: 2px; }
+select, input[type=search] { width: 100%; padding: 5px 8px; }
+.controls { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; font-size: 12px; }
+fieldset { margin: 4px 0 0; padding: 0; border: 0; }
+fieldset label { display: flex; align-items: center; gap: 6px; margin-bottom: 5px; font-size: 12px; }
+fieldset input { margin: 0; }
+.swatch { width: 15px; flex: 0 0 15px; border-top: 2px solid var(--ink); }
+.swatch.async { border-top-style: dashed; }
+#searchResults { display: grid; gap: 4px; max-height: 145px; overflow: auto; font-size: 12px; }
+#searchResults:empty { display: none; }
+#searchResults button { text-align: left; overflow-wrap: anywhere; }
+main { position: relative; min-height: 0; background-color: #f5f7fb; background-image: radial-gradient(#cfd9e6 .8px, transparent .8px); background-size: 18px 18px; }
+#graph { position: absolute; inset: 0; }
+#empty { position: absolute; inset: 18px auto auto 18px; margin: 0; padding: 10px 12px; border-radius: 6px; background: #fff; }
+#tip { position: fixed; z-index: 2; pointer-events: none; max-width: min(460px, 86vw); max-height: 45vh; overflow: hidden; white-space: pre-wrap; overflow-wrap: anywhere; padding: 7px 10px; border-radius: 6px; background: #17243b; color: #fff; font-size: 12px; }
+@media (max-width: 700px) { #app { grid-template-columns: 1fr; grid-template-rows: minmax(180px, 38dvh) minmax(0, 1fr); } aside { border-right: 0; border-bottom: 1px solid #dce5ef; } }
 </style>
 </head>
 <body>
 <div id="app">
   <aside>
     <h1>Граф вызовов</h1>
-    <div class="metric"><span>Цель</span><strong id="target"></strong></div>
-    <div class="metric"><span>Узлы</span><strong id="nodeCount"></strong></div>
-    <div class="metric"><span>Рёбра</span><strong id="edgeCount"></strong></div>
-    <div class="legend">
-      <span class="legend-item" data-hint="Метод или функция, которая напрямую вызывает выбранный целевой метод."><i class="swatch" style="background:#16a34a"></i>Входящие в цель</span>
-      <span class="legend-item" data-hint="Метод или функция, вызываемая напрямую из целевого метода."><i class="swatch" style="background:#dc2626"></i>Исходящие из цели</span>
-      <span class="legend-item" data-hint="Продолжение внутри раскрытого среза: не прямой вызов к цели или из неё, а следующий шаг после входящего/исходящего узла."><i class="swatch dashed"></i>Раскрытое продолжение</span>
-      <span class="legend-item" data-hint="У узла есть скрытые соседи. Кнопка «+N» рядом с узлом разворачивает их, «−» сворачивает. Клик по самому узлу только показывает информацию."><i class="swatch ring"></i>Есть скрытые соседи (+N)</span>
-      <span class="legend-item" data-hint="Залитый кружок — метод приложения. Полый — инфраструктура/vendor (граница). Толстое тёмное кольцо — целевой метод. Цвет во всех случаях = неймспейс."><i class="swatch hollow"></i>Полый = infra, кольцо = цель</span>
-    </div>
-    <div id="nsLegend" class="legend"></div>
-    <div class="controls">
-      <div class="buttons">
+    <div class="metrics"><span>Узлы <strong id="nodeCount"></strong></span><span>Связи <strong id="edgeCount"></strong></span></div>
+    <div id="settings">
+      <input id="search" type="search" placeholder="Поиск класса или метода" aria-label="Поиск класса или метода" autocomplete="off">
+      <div id="searchResults" aria-live="polite"></div>
+      <select id="namespace" aria-label="Подсветить пространство имён"><option value="">Все пространства имён</option></select>
+      <div class="controls">
         <button id="expandAll" type="button">Развернуть всё</button>
         <button id="collapseAll" type="button">Свернуть до цели</button>
+        <button id="fit" type="button">Вместить граф</button>
+        <button id="center" type="button">К выбранному узлу</button>
       </div>
-      <label><input type="checkbox" id="hideInfra"> Скрыть infra</label>
-      <label><input type="checkbox" id="hideLabels"> Скрыть подписи</label>
+      <fieldset id="status">
+        <legend>Связи</legend>
+        <label><input type="checkbox" value="confirmed" checked><i class="swatch" style="--ink:#16824b"></i>Подтверждена тестами</label>
+        <label><input type="checkbox" value="runtime" checked><i class="swatch" style="--ink:#7e22ce"></i>Только в тестах</label>
+        <label><input type="checkbox" value="static" checked><i class="swatch" style="--ink:#64748b"></i>Статическая</label>
+        <label><input type="checkbox" value="async" checked><i class="swatch async" style="--ink:#b45309"></i>Асинхронный переход из карты</label>
+      </fieldset>
+      <fieldset>
+        <legend>Вид</legend>
+        <label><input type="checkbox" id="focus"> Фокус на выбранном узле</label>
+        <label><input type="checkbox" id="hideInfra"> Скрыть инфраструктуру</label>
+        <label><input type="checkbox" id="hideLabels"> Скрыть подписи</label>
+      </fieldset>
     </div>
-    <input id="search" placeholder="Поиск метода">
-    <div id="details">Клик по узлу — информация о нём. Кнопка «+N» рядом с узлом разворачивает соседей, «−» сворачивает. Наведите курсор, чтобы увидеть FQCN и подсветить связи.</div>
+    <section id="details" aria-label="Выбранный узел">
+      <strong id="symbol"></strong>
+      <div id="metadata"></div>
+      <button id="toggleBranch" type="button" hidden>Развернуть соседей</button>
+      <div id="edgeDetails"></div>
+    </section>
   </aside>
-  <main><svg id="graph"></svg><div id="tip"></div></main>
+  <main>
+    <div id="graph" aria-label="Связи методов"></div>
+    <p id="empty" role="status" hidden></p>
+  </main>
+  <div id="tip" role="tooltip" hidden></div>
 </div>
-<script src="https://cdn.jsdelivr.net/npm/d3@7"></script>
+<script src="https://cdn.jsdelivr.net/npm/cytoscape@3.35.0/dist/cytoscape.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/dagre@0.8.5/dist/dagre.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/cytoscape-dagre@2.5.0/cytoscape-dagre.js"></script>
 <script>
-const data = $json;
-const targetClass = data.target.includes("::") ? data.target.slice(0, data.target.lastIndexOf("::")) : null;
-document.getElementById("target").textContent = data.target;
+const data = /* graph data */;
 
-const svg = d3.select("#graph");
-const root = svg.node();
-const g = svg.append("g");
-svg.call(d3.zoom().scaleExtent([0.1, 4]).on("zoom", event => g.attr("transform", event.transform)));
+const $ = id => document.getElementById(id);
+const byId = new Map(data.nodes.map(node => [node.id, node]));
+const tip = $("tip");
 
-const arrowLength = 10;
-const defs = svg.append("defs");
-addArrow("arrow-incoming", "#16a34a");
-addArrow("arrow-outgoing", "#dc2626");
-addArrow("arrow-internal", "#64748b");
-
-// --- data model -----------------------------------------------------------
-const nodes = data.nodes.map(d => ({...d}));
-const byId = new Map(nodes.map(n => [n.id, n]));
-
-// --- namespace colours -----------------------------------------------------
-// Colour is a pure function of the namespace name (FNV-1a hash), so a namespace
-// is always the same colour regardless of which call branch it appears in. To
-// avoid the near-identical hues a raw hash->hue would produce, the hash is spread
-// across a 3D HSL space (independent hue/saturation/lightness digits). The colour
-// tints the node fill, the class part of the label, and object return types.
-const NEUTRAL = "#94a3b8"; // free functions, builtins, no namespace
-function namespaceOf(id) {
-  const sep = id.lastIndexOf("::");
-  if (sep === -1) { return null; } // free function
-  const cls = id.slice(0, sep);
-  const p = cls.lastIndexOf("\\\\");
-  return p === -1 ? "" : cls.slice(0, p);
-}
-function typeNamespace(t) {
-  if (!t) { return null; }
-  const first = t.replace(/^\\?/, "").split(/[|&<>() ,]/)[0];
-  if (!first || !first.includes("\\\\")) { return null; }
-  return first.slice(0, first.lastIndexOf("\\\\"));
-}
-function hashCode(s) {
-  let h = 2166136261;
-  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
-  return h >>> 0;
-}
-// Quantised HSL: hue snaps to one of 20 buckets, with 3 saturation and 4
-// lightness steps. Bucketing avoids the confusing "almost identical" hues a
-// continuous hash->hue produces — two namespaces are either clearly a different
-// hue or clearly a different shade, never a 2° near-miss.
-const NS_SATS = [50, 66, 82];
-const NS_LIGHTS = [40, 48, 56, 62];
-function nsColor(ns) {
-  if (ns === null || ns === undefined) { return NEUTRAL; }
-  const h = hashCode(ns);
-  const hue = (h % 20) * 18;
-  const sat = NS_SATS[Math.floor(h / 20) % 3];
-  const light = NS_LIGHTS[Math.floor(h / 60) % 4];
-  return "hsl(" + hue + ", " + sat + "%, " + light + "%)";
-}
-const nsCount = new Map();
-nodes.forEach(n => { const ns = namespaceOf(n.id); if (ns !== null) { nsCount.set(ns, (nsCount.get(ns) || 0) + 1); } });
-const nsList = [...nsCount.keys()].sort((a, b) => nsCount.get(b) - nsCount.get(a) || a.localeCompare(b));
-function nodeColor(d) { return nsColor(namespaceOf(d.id)); }
-function fillColor(d) { return (d.infrastructure && d.id !== data.target) ? "#ffffff" : nodeColor(d); }
-function strokeColor(d) {
-  if (d.id === data.target) { return "#111827"; }
-  if (d.infrastructure) { return nodeColor(d); }
-  return "#ffffff";
+if (typeof cytoscape !== "function" || !byId.has(data.target)) {
+  $("empty").hidden = false;
+  $("empty").textContent = byId.has(data.target)
+    ? "Не загрузился Cytoscape.js. Проверьте доступ к CDN и обновите страницу."
+    : "Метод не найден: " + data.target;
+  $("settings").inert = true;
+  $("details").hidden = true;
+} else {
+  renderGraph();
 }
 
-// Undirected adjacency (real call from/to) drives expand/collapse and hover.
-const adj = new Map();
-function link2(a, b) { if (!adj.has(a)) adj.set(a, new Set()); adj.get(a).add(b); }
-data.edges.forEach(e => {
-  if (byId.has(e.from) && byId.has(e.to) && e.from !== e.to) { link2(e.from, e.to); link2(e.to, e.from); }
-});
+function renderGraph() {
+  const edgeColors = { static: "#64748b", confirmed: "#16824b", runtime: "#7e22ce", async: "#b45309" };
+  const labels = { static: "Статическая связь", confirmed: "Подтверждена тестами", runtime: "Только в тестах", async: "Асинхронный переход" };
+  const statusFields = [...document.querySelectorAll("#status input")];
+  const expanded = new Set([data.target]);
+  const groups = new Map();
+  const namespaces = new Map();
+  const labelCanvas = document.createElement("canvas").getContext("2d");
+  labelCanvas.font = "600 12px system-ui, sans-serif";
+  let selected = data.target;
+  let hovered = null;
+  let autoFocused = false;
+  let visible = new Set();
+  let links = [];
+  let adjacent = new Map();
+  let paths = new Map();
 
-// Aggregate multiple call sites between the same visual pair into one link.
-const linkMap = new Map();
-data.edges.forEach(e => {
-  const s = byId.has(e.visualFrom) ? e.visualFrom : e.from;
-  const t = e.to;
-  if (!byId.has(s) || !byId.has(t) || s === t) { return; }
-  const key = s + "|" + t;
-  let l = linkMap.get(key);
-  if (!l) { l = { a: s, b: t, direction: e.direction, count: 0 }; linkMap.set(key, l); }
-  l.count++;
-});
-const allLinks = [...linkMap.values()];
-allLinks.forEach(l => {
-  const bidir = linkMap.has(l.b + "|" + l.a);
-  l.curve = bidir ? (l.a < l.b ? 1 : -1) : 0; // opposite bows so a<->b don't overlap
-});
+  function shorten(label) {
+    if (labelCanvas.measureText(label).width <= 174) return label;
+    while (labelCanvas.measureText(label + "…").width > 174) label = label.slice(0, -1);
+    return label + "…";
+  }
 
-// --- view state ------------------------------------------------------------
-const expanded = new Set([data.target]); // nodes whose neighbours are shown
-let hideInfra = false;
-let hideLabels = false; // labels shown by default; the checkbox hides them
-let searchQuery = "";   // active search filter (empty = none)
+  for (const node of data.nodes) {
+    const sep = node.id.lastIndexOf("::");
+    const className = sep < 0 ? "" : node.id.slice(0, sep);
+    const namespace = className.split("\\").slice(0, -1).join("\\");
+    node.namespace = namespace;
+    node.shortLabel = sep < 0
+      ? shorten(node.id.split("\\").at(-1))
+      : shorten(className.split("\\").at(-1)) + "\n" + shorten(node.id.slice(sep + 2));
+    namespaces.set(namespace, (namespaces.get(namespace) || 0) + 1);
+  }
+  for (const [ns, count] of [...namespaces].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))) {
+    $("namespace").add(new Option((ns || "(глобальное)") + " (" + count + ")", ns || "(global)"));
+  }
+  for (const edge of data.edges) {
+    if (!byId.has(edge.from) || !byId.has(edge.to)) continue;
+    const type = edge.kind === "async" ? "async" : edge.evidence;
+    const key = JSON.stringify([edge.from, edge.to, type, edge.route, edge.queue]);
+    if (!groups.has(key)) {
+      groups.set(key, { id: "edge-" + groups.size, source: edge.from, target: edge.to, type, route: edge.route, queue: edge.queue, sites: [] });
+    }
+    groups.get(key).sites.push(edge);
+  }
 
-function shown(id) { return !hideInfra || !byId.get(id).infrastructure; }
-function neighbours(id) {
-  const set = adj.get(id) || new Set();
-  return hideInfra ? [...set].filter(shown) : [...set];
-}
-// Visible set for a given expanded-set (pure; used to probe what a collapse hides).
-function visibleFrom(expandedSet) {
-  const V = new Set();
-  if (shown(data.target)) { V.add(data.target); }
-  let changed = true;
-  while (changed) {
-    changed = false;
-    expandedSet.forEach(e => {
-      if (!V.has(e)) { return; }
-      neighbours(e).forEach(nb => { if (!V.has(nb)) { V.add(nb); changed = true; } });
+  function namespaceColor(ns) {
+    let hash = 2166136261;
+    for (const ch of ns) hash = Math.imul(hash ^ ch.charCodeAt(0), 16777619);
+    return ns === "" ? "#64748b" : "hsl(" + ((hash >>> 0) % 360) + ", 60%, 40%)";
+  }
+
+  const cy = cytoscape({
+    container: $("graph"),
+    minZoom: 0.002,
+    maxZoom: 2.7,
+    selectionType: "single",
+    autounselectify: true,
+    layout: { name: "preset" },
+    style: [
+      { selector: "node", style: {
+        shape: "round-rectangle",
+        width: 194,
+        height: 40,
+        "background-color": "#ffffff",
+        "border-color": "data(color)",
+        "border-width": 1.6,
+        color: "#17243b",
+        label: "data(label)",
+        "font-family": "system-ui, sans-serif",
+        "font-size": 12,
+        "font-weight": 600,
+        "text-wrap": "wrap",
+        "text-max-width": 179,
+        "text-valign": "center",
+        "text-halign": "center",
+        "z-index": 1,
+      } },
+      { selector: "node.infra", style: { "border-style": "dashed", "background-color": "#f8fafc" } },
+      { selector: "node.target", style: { "border-width": 3, "background-color": "#eef6ff" } },
+      { selector: "node.chosen", style: { "border-width": 3, "border-color": "#2563eb" } },
+      { selector: "node.match", style: { "background-color": "#fef3c7" } },
+      { selector: "node.unlabelled", style: { label: "" } },
+      { selector: "edge", style: {
+        width: 1.5,
+        "curve-style": "bezier",
+        "control-point-step-size": 60,
+        "line-color": "data(color)",
+        "target-arrow-shape": "triangle",
+        "target-arrow-color": "data(color)",
+        "arrow-scale": 0.85,
+        opacity: 0.78,
+      } },
+      { selector: "edge.async", style: { "line-style": "dashed" } },
+      { selector: "edge.taxi", style: { "curve-style": "taxi", "taxi-direction": "horizontal", "taxi-turn": "24px" } },
+      { selector: "edge.highlighted", style: { width: 2.5, opacity: 1 } },
+      { selector: ".dim", style: { opacity: 0.13 } },
+      { selector: "edge.dim", style: { opacity: 0.075 } },
+    ],
+  });
+
+  function filterGraph() {
+    const types = new Set(statusFields.filter(field => field.checked).map(field => field.value));
+    const show = id => id === data.target || !$("hideInfra").checked || !byId.get(id).infrastructure;
+    links = [...groups.values()].filter(link => types.has(link.type) && show(link.source) && show(link.target));
+    adjacent = new Map();
+    for (const {source, target} of links) {
+      if (!adjacent.has(source)) adjacent.set(source, new Set());
+      if (!adjacent.has(target)) adjacent.set(target, new Set());
+      adjacent.get(source).add(target);
+      adjacent.get(target).add(source);
+    }
+    paths = new Map([[data.target, null]]);
+    const queue = [data.target];
+    for (let i = 0; i < queue.length; ++i) {
+      for (const next of adjacent.get(queue[i]) || []) {
+        if (paths.has(next)) continue;
+        paths.set(next, queue[i]);
+        queue.push(next);
+      }
+    }
+  }
+
+  function visibleFrom(blocked = null) {
+    const seen = new Set([data.target]);
+    const queue = [data.target];
+    for (let i = 0; i < queue.length; ++i) {
+      const current = queue[i];
+      if (!expanded.has(current) || blocked === current) continue;
+      for (const neighbor of adjacent.get(current) || []) {
+        if (seen.has(neighbor)) continue;
+        seen.add(neighbor);
+        queue.push(neighbor);
+      }
+    }
+    return seen;
+  }
+
+  function layout(edges) {
+    if (cy.nodes().length <= 200 && edges.length <= 600 && typeof cytoscapeDagre === "function") {
+      cy.layout({
+        name: "dagre",
+        rankDir: "LR",
+        ranker: "tight-tree",
+        nodeSep: 14,
+        rankSep: 72,
+        fit: false,
+      }).run();
+      return;
+    }
+    // Dagre is synchronous. Keep very large slices usable with linear-time columns.
+    const forward = new Map();
+    const backward = new Map();
+    for (const {source, target} of edges) {
+      if (!forward.has(source)) forward.set(source, []);
+      if (!backward.has(target)) backward.set(target, []);
+      forward.get(source).push(target);
+      backward.get(target).push(source);
+    }
+    function distances(neighbors) {
+      const depth = new Map([[data.target, 0]]);
+      const queue = [data.target];
+      for (let i = 0; i < queue.length; ++i) {
+        for (const next of neighbors.get(queue[i]) || []) {
+          if (depth.has(next)) continue;
+          depth.set(next, depth.get(queue[i]) + 1);
+          queue.push(next);
+        }
+      }
+      return depth;
+    }
+    const outgoing = distances(forward);
+    const incoming = distances(backward);
+    const nearby = distances(adjacent);
+    const columns = new Map();
+    for (const node of cy.nodes()) {
+      const id = node.id();
+      const rank = outgoing.get(id) ?? -(incoming.get(id) ?? -nearby.get(id));
+      if (!columns.has(rank)) columns.set(rank, []);
+      columns.get(rank).push(node);
+    }
+    cy.batch(() => {
+      for (const [rank, nodes] of columns) {
+        nodes.forEach((node, at) => node.position({ x: rank * 256, y: (at - (nodes.length - 1) / 2) * 55 }));
+      }
     });
   }
-  return V;
-}
-function computeVisible() {
-  const V = visibleFrom(expanded);
-  [...expanded].forEach(e => { if (!V.has(e)) { expanded.delete(e); } }); // prune orphaned
-  return V;
-}
-function hiddenCount(id, V) {
-  let c = 0;
-  neighbours(id).forEach(nb => { if (!V.has(nb)) { c++; } });
-  return c;
-}
 
-const linkLayer = g.append("g");
-const nodeLayer = g.append("g");
-let linkSel = linkLayer.selectAll("path");
-let nodeSel = nodeLayer.selectAll("g.node");
-const drag = d3.drag().on("start", dragstarted).on("drag", dragged).on("end", dragended);
-
-const simulation = d3.forceSimulation()
-  .force("link", d3.forceLink().id(d => d.id).distance(105).strength(0.6))
-  .force("charge", d3.forceManyBody().strength(-360))
-  .force("center", d3.forceCenter(root.clientWidth / 2, root.clientHeight / 2))
-  .force("collide", d3.forceCollide(38))
-  .on("tick", ticked);
-
-function redraw() {
-  const V = computeVisible();
-  const visNodes = nodes.filter(n => V.has(n.id));
-  // Hand d3.forceLink node object references (not id strings) so it never has
-  // to resolve — a stray string source/target throws "cannot create vx".
-  const visLinks = allLinks
-    .filter(l => V.has(l.a) && V.has(l.b))
-    .map(l => ({...l, source: byId.get(l.a), target: byId.get(l.b)}));
-
-  linkSel = linkLayer.selectAll("path").data(visLinks, d => d.a + "|" + d.b)
-    .join(enter => enter.append("path"));
-  linkSel.attr("class", d => "link " + d.direction).attr("marker-end", d => "url(#arrow-" + d.direction + ")");
-
-  nodeSel = nodeLayer.selectAll("g.node").data(visNodes, d => d.id).join(enter => {
-    const gEnter = enter.append("g").attr("class", nodeClass).call(drag);
-    gEnter.append("circle").attr("class", "ring").attr("r", d => radius(d) + 4);
-    gEnter.append("circle").attr("class", "core").attr("r", radius)
-      .attr("fill", fillColor).attr("stroke", strokeColor)
-      .attr("stroke-width", d => d.id === data.target ? 3 : 2);
-    gEnter.append("text").attr("class", "lbl").attr("y", d => -(radius(d) + 8)).each(setLabel);
-    const toggle = gEnter.append("g").attr("class", "toggle")
-      .attr("transform", d => "translate(" + (radius(d) + 9) + "," + (-(radius(d) + 2)) + ")")
-      .on("click", onToggle);
-    toggle.append("circle").attr("class", "toggle-bg").attr("r", 7.5);
-    toggle.append("text").attr("class", "toggle-lbl").attr("y", 3);
-    gEnter.on("click", onClick).on("mouseover", onOver).on("mousemove", onMove).on("mouseout", onOut);
-    return gEnter;
-  });
-  // The "+N" / "−" button is the only expand/collapse affordance; a plain node
-  // click just selects (see onClick), so it can never wipe out the view.
-  // Collapse "−" appears only when collapsing actually hides something, so pure
-  // leaves (whose neighbours stay anchored elsewhere) get no useless button.
-  const canExpand = d => hiddenCount(d.id, V) > 0;
-  const canCollapse = d => {
-    if (!expanded.has(d.id)) { return false; }
-    const probe = new Set(expanded);
-    probe.delete(d.id);
-    return visibleFrom(probe).size < V.size;
-  };
-  nodeSel.classed("expandable", canExpand);
-  nodeSel.select(".toggle")
-    .attr("display", d => (canExpand(d) || canCollapse(d)) ? null : "none")
-    .classed("collapse", canCollapse);
-  nodeSel.select(".toggle-lbl").text(d => canExpand(d) ? "+" + hiddenCount(d.id, V) : "−");
-  applyLabels();
-  applySearch();
-
-  // Spread denser graphs: stronger repulsion and longer links as the view grows.
-  // Set nodes() before links() so forceLink initialises against the live nodes.
-  const n = visNodes.length;
-  simulation.nodes(visNodes);
-  simulation.force("charge").strength(-360 - n * 4);
-  simulation.force("link").distance(105 + Math.min(n, 60)).links(visLinks);
-  simulation.force("collide").radius(38 + Math.min(n, 80) * 0.15);
-  simulation.alpha(0.6).restart();
-
-  document.getElementById("nodeCount").textContent = visNodes.length + " / " + nodes.length;
-  document.getElementById("edgeCount").textContent = visLinks.length;
-}
-
-// Labels shown by default; "Скрыть подписи" hides all but the target, and
-// hovering re-lights a node and its neighbours (see onOver).
-function applyLabels() {
-  nodeSel.classed("labeled", d => !hideLabels || d.id === data.target);
-}
-
-// Search dims everything except matches and their edges (same focus effect as
-// hover). Kept separate from click-selection so redraw/mouseout can restore it.
-function applySearch() {
-  const matches = d => searchQuery !== "" && d.id.toLowerCase().includes(searchQuery);
-  nodeSel.classed("match", matches);
-  if (searchQuery === "") {
-    nodeSel.classed("dim", false);
-    linkSel.classed("dim", false);
-    return;
-  }
-  const hits = new Set(nodes.filter(matches).map(n => n.id));
-  nodeSel.classed("dim", d => !hits.has(d.id));
-  linkSel.classed("dim", l => !(hits.has(l.a) || hits.has(l.b)));
-}
-
-function ticked() {
-  linkSel.attr("d", linkPath);
-  nodeSel.attr("transform", d => "translate(" + d.x + "," + d.y + ")");
-}
-
-// --- interaction -----------------------------------------------------------
-function onClick(event, d) { selectNode(d); } // plain click: info only, never collapse
-function onToggle(event, d) {
-  event.stopPropagation(); // don't also fire the node-body click
-  if (expanded.has(d.id) && hiddenCount(d.id, computeVisible()) === 0) { expanded.delete(d.id); }
-  else { expanded.add(d.id); }
-  selectNode(d);
-  redraw();
-}
-function onOver(event, d) {
-  showTip(event, d.returnType ? d.id + " : " + d.returnType : d.id);
-  const nb = new Set(neighbours(d.id));
-  nodeSel.classed("dim", n => n.id !== d.id && !nb.has(n.id));
-  nodeSel.classed("labeled", n => n.id === d.id || nb.has(n.id));
-  linkSel.classed("dim", l => l.a !== d.id && l.b !== d.id).classed("hl", l => l.a === d.id || l.b === d.id);
-}
-function onMove(event) { moveTip(event); }
-function onOut() {
-  hideTip();
-  linkSel.classed("hl", false);
-  applyLabels();
-  applySearch(); // restore any active search focus (or clear if none)
-}
-
-const tip = document.getElementById("tip");
-function showTip(event, text) { tip.textContent = text; tip.style.display = "block"; moveTip(event); }
-function moveTip(event) { tip.style.left = (event.clientX + 14) + "px"; tip.style.top = (event.clientY + 14) + "px"; }
-function hideTip() { tip.style.display = "none"; }
-
-document.getElementById("search").addEventListener("input", event => {
-  searchQuery = event.target.value.toLowerCase().trim();
-  document.querySelectorAll("#nsLegend .legend-item.active").forEach(el => el.classList.remove("active"));
-  applySearch();
-});
-document.getElementById("expandAll").addEventListener("click", () => {
-  nodes.forEach(n => expanded.add(n.id));
-  redraw();
-});
-document.getElementById("collapseAll").addEventListener("click", () => {
-  expanded.clear();
-  expanded.add(data.target);
-  redraw();
-});
-document.getElementById("hideInfra").addEventListener("change", event => {
-  hideInfra = event.target.checked;
-  redraw();
-});
-document.getElementById("hideLabels").addEventListener("change", event => {
-  hideLabels = event.target.checked;
-  applyLabels();
-});
-
-function selectNode(d) {
-  nodeSel.classed("selected", n => n.id === d.id);
-  const incoming = data.edges.filter(e => e.to === d.id).length;
-  const outgoing = data.edges.filter(e => e.from === d.id).length;
-  const hidden = hiddenCount(d.id, computeVisible());
-  document.getElementById("details").innerHTML =
-    "<strong>" + escapeHtml(d.id) + "</strong>" +
-    (d.returnType ? "<br>Возвращает: <code>" + escapeHtml(d.returnType) + "</code>" : "") +
-    "<br>" + escapeHtml(d.file) + ":" + d.line +
-    "<br>Входящие: " + incoming + " &nbsp; Исходящие: " + outgoing +
-    (hidden ? "<br>Скрытых соседей: " + hidden + " (кнопка «+N» разворачивает)" : "");
-}
-
-// --- geometry / helpers ----------------------------------------------------
-function nodeClass(d) { return "node " + (d.id === data.target ? "target" : d.infrastructure ? "infra" : "app"); }
-function labelParts(id) {
-  const sep = id.lastIndexOf("::");
-  if (sep === -1) { return { cls: null, method: id.split("\\\\").pop() }; }
-  const cls = id.slice(0, sep);
-  const method = id.slice(sep + 2);
-  // A bare magic-method name ("__construct") is meaningless without its class,
-  // so always qualify those even for the target's own class.
-  if (cls === targetClass && !method.startsWith("__")) { return { cls: null, method }; }
-  return { cls: cls.split("\\\\").pop(), method };
-}
-function shortType(t) { return t.replace(/[\\w\\\\]+/g, m => m.split("\\\\").pop()); }
-// Build the node label as coloured tspans: class (muted) :: method (bold) : type.
-function setLabel(d) {
-  const p = labelParts(d.id);
-  const t = d3.select(this);
-  t.selectAll("*").remove();
-  if (p.cls) {
-    t.append("tspan").attr("class", "lbl-cls").attr("fill", nodeColor(d)).text(p.cls);
-    t.append("tspan").attr("class", "lbl-sep").text("::");
-  }
-  t.append("tspan").attr("class", "lbl-mth").text(p.method);
-  if (d.returnType && d.returnType !== "void") {
-    t.append("tspan").attr("class", "lbl-ret").attr("fill", nsColor(typeNamespace(d.returnType))).text(": " + shortType(d.returnType));
-  }
-}
-function radius(d) { return d.id === data.target ? 9 : 6; }
-function linkPath(d) {
-  const s = d.source, t = d.target;
-  const dx = t.x - s.x, dy = t.y - s.y;
-  const len = Math.sqrt(dx * dx + dy * dy) || 1;
-  const ux = dx / len, uy = dy / len;
-  const sx = s.x + ux * (radius(s) + 2), sy = s.y + uy * (radius(s) + 2);
-  const ex = t.x - ux * (radius(t) + 2 + arrowLength), ey = t.y - uy * (radius(t) + 2 + arrowLength);
-  if (!d.curve) { return "M" + sx + " " + sy + "L" + ex + " " + ey; }
-  const off = 24 * d.curve;
-  const cx = (sx + ex) / 2 - uy * off, cy = (sy + ey) / 2 + ux * off;
-  return "M" + sx + " " + sy + "Q" + cx + " " + cy + " " + ex + " " + ey;
-}
-function addArrow(id, color) {
-  defs.append("marker")
-    .attr("id", id).attr("viewBox", "0 -5 10 10").attr("refX", 0).attr("refY", 0)
-    .attr("markerUnits", "userSpaceOnUse").attr("markerWidth", arrowLength).attr("markerHeight", arrowLength).attr("orient", "auto")
-    .append("path").attr("d", "M0,-5L10,0L0,5").attr("fill", color);
-}
-function escapeHtml(s) {
-  return String(s).replace(/[&<>"']/g, c => {
-    if (c === "&") return "&amp;";
-    if (c === "<") return "&lt;";
-    if (c === ">") return "&gt;";
-    if (c === "\"") return "&quot;";
-    return "&#039;";
-  });
-}
-function dragstarted(event, d) { if (!event.active) simulation.alphaTarget(0.3).restart(); d.fx = d.x; d.fy = d.y; }
-function dragged(event, d) { d.fx = event.x; d.fy = event.y; }
-function dragended(event, d) { if (!event.active) simulation.alphaTarget(0); d.fx = null; d.fy = null; }
-
-// Namespace colour legend (only namespaces actually present as nodes),
-// showing the full namespace so it is clear what each colour maps to.
-(function buildNsLegend() {
-  const box = document.getElementById("nsLegend");
-  nsList.forEach(ns => {
-    const item = document.createElement("span");
-    item.className = "legend-item";
-    item.innerHTML = '<i class="swatch dot" style="background:' + nsColor(ns) + '"></i><span class="ns-name">' + escapeHtml(ns || "(global)") + '</span><span class="ns-count">' + nsCount.get(ns) + '</span>';
-    // Click a namespace to filter the graph by it (toggles off if already active).
-    item.addEventListener("click", () => {
-      const active = searchQuery === ns.toLowerCase();
-      const search = document.getElementById("search");
-      search.value = active ? "" : ns;
-      searchQuery = active ? "" : ns.toLowerCase();
-      box.querySelectorAll(".legend-item").forEach(el => el.classList.remove("active"));
-      if (!active) { item.classList.add("active"); }
-      applySearch();
+  function redraw(anchor = selected) {
+    const anchorNode = cy.getElementById(anchor);
+    const before = anchorNode.empty() ? null : anchorNode.renderedPosition();
+    visible = visibleFrom();
+    if (!visible.has(selected)) selected = data.target;
+    const edges = links.filter(link => visible.has(link.source) && visible.has(link.target));
+    const next = new Set([...visible, ...edges.map(link => link.id)]);
+    cy.batch(() => {
+      cy.elements().filter(element => !next.has(element.id())).remove();
+      const right = cy.nodes().empty() ? 0 : cy.nodes().boundingBox({includeLabels: false}).x2;
+      cy.add([...visible].filter(id => cy.getElementById(id).empty()).map((id, i) => ({
+        data: { id, label: byId.get(id).shortLabel, color: namespaceColor(byId.get(id).namespace) },
+        position: { x: right + 240 + 240 * (i % 20), y: 64 * Math.floor(i / 20) },
+        classes: id === data.target ? "target" : byId.get(id).infrastructure ? "infra" : "",
+      })));
+      cy.add(edges.filter(edge => cy.getElementById(edge.id).empty()).map(edge => ({
+        data: {...edge, color: edgeColors[edge.type]},
+        classes: edge.type,
+      })));
     });
-    box.appendChild(item);
-  });
-})();
+    layout(edges);
+    const pairCounts = new Map();
+    const pairOf = (left, right) => JSON.stringify([left, right].sort());
+    for (const {source, target} of edges) {
+      const key = pairOf(source, target);
+      pairCounts.set(key, (pairCounts.get(key) || 0) + 1);
+    }
+    cy.batch(() => {
+      for (const edge of cy.edges()) {
+        const source = edge.source();
+        const target = edge.target();
+        edge.toggleClass("taxi", target.position("x") - source.position("x") > 400
+          && pairCounts.get(pairOf(source.id(), target.id())) === 1);
+      }
+    });
+    if (before && visible.has(anchor)) {
+      const after = cy.getElementById(anchor).renderedPosition();
+      cy.panBy({ x: before.x - after.x, y: before.y - after.y });
+    } else {
+      cy.fit(cy.elements(), 32);
+      if (cy.zoom() < 0.8) {
+        cy.zoom(0.9);
+        cy.center(cy.getElementById(selected));
+      }
+    }
 
-redraw();
+    $("nodeCount").textContent = visible.size + " / " + data.nodes.length;
+    $("edgeCount").textContent = edges.reduce((total, link) => total + link.sites.length, 0) + " / " + data.edges.length;
+    hovered = null;
+    tip.hidden = true;
+    selectNode(selected);
+    updateSearch();
+  }
+
+  function applyHighlight() {
+    const search = $("search").value.trim().toLowerCase();
+    const ns = $("namespace").value;
+    const active = hovered ?? ($("focus").checked ? selected : null);
+    const matches = id => (!search || id.toLowerCase().includes(search))
+      && (!ns || byId.get(id).namespace === (ns === "(global)" ? "" : ns));
+    const focused = id => active === null || id === active || adjacent.get(active)?.has(id);
+    cy.batch(() => {
+      for (const node of cy.nodes()) {
+        const id = node.id();
+        node.toggleClass("chosen", id === selected);
+        node.toggleClass("dim", !focused(id) || (id !== selected && !matches(id)));
+        node.toggleClass("match", Boolean(search || ns) && matches(id));
+        node.toggleClass("unlabelled", $("hideLabels").checked && id !== selected && id !== hovered);
+      }
+      for (const edge of cy.edges()) {
+        const {source, target} = edge.data();
+        const touches = active !== null && (source === active || target === active);
+        edge.toggleClass("highlighted", touches);
+        edge.toggleClass("dim", (active !== null && !touches) || (!matches(source) && !matches(target)));
+      }
+    });
+  }
+
+  function selectNode(id) {
+    selected = id;
+    const node = byId.get(id);
+    const hidden = [...(adjacent.get(id) || [])].filter(neighbor => !visible.has(neighbor)).length;
+    const collapse = expanded.has(id) && visibleFrom(id).size < visible.size;
+    const edges = cy.getElementById(id).connectedEdges();
+    let incoming = 0;
+    let outgoing = 0;
+    for (const edge of edges) {
+      const count = edge.data("sites").length;
+      if (edge.data("target") === id) incoming += count;
+      if (edge.data("source") === id) outgoing += count;
+    }
+    $("symbol").textContent = node.id;
+    $("metadata").textContent = [
+      node.file + ":" + node.line,
+      node.returnType ? "Возвращает " + node.returnType : "",
+      "Видимых входящих: " + incoming + " · исходящих: " + outgoing,
+    ].filter(Boolean).join("\n");
+    $("toggleBranch").hidden = !hidden && !collapse;
+    $("toggleBranch").textContent = hidden ? "Развернуть соседей (+" + hidden + ")" : "Свернуть соседей";
+    $("edgeDetails").textContent = "";
+    applyHighlight();
+  }
+
+  function edgeDetails(edge) {
+    const {source, target, type, route, queue, sites} = edge.data();
+    return [source + " → " + target, labels[type] + (route ? " · " + route : ""), ...(queue ? ["Очередь: " + queue] : []), ...sites.map(site =>
+      (site.file ? site.file + ":" + site.line : "Место вызова неизвестно")
+      + (site.hits ? " · Выполнений: " + site.hits : "")
+    )].join("\n");
+  }
+
+  function showTip(event, content) {
+    const pointer = event.originalEvent;
+    if (!pointer || !Number.isFinite(pointer.clientX)) return;
+    tip.textContent = content;
+    tip.hidden = false;
+    tip.style.left = Math.max(6, Math.min(pointer.clientX + 13, innerWidth - tip.offsetWidth - 8)) + "px";
+    tip.style.top = Math.max(6, Math.min(pointer.clientY + 13, innerHeight - tip.offsetHeight - 8)) + "px";
+  }
+
+  function updateSearch() {
+    const query = $("search").value.trim().toLowerCase();
+    const results = $("searchResults");
+    results.replaceChildren();
+    if (!query) return;
+    const hits = data.nodes.filter(node => node.id.toLowerCase().includes(query) && paths.has(node.id));
+    for (const node of hits.slice(0, 16)) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = node.id;
+      button.addEventListener("click", () => reveal(node.id));
+      results.append(button);
+    }
+    if (!hits.length) results.textContent = "Нет совпадений при текущих фильтрах";
+    else if (hits.length > 16) results.append("Уточните запрос · найдено " + hits.length);
+  }
+
+  function reveal(id) {
+    if (!visible.has(id)) {
+      if (!paths.has(id)) return;
+      for (let parent = paths.get(id); parent !== null; parent = paths.get(parent)) expanded.add(parent);
+      selected = id;
+      redraw();
+    }
+    selectNode(id);
+    if (cy.zoom() < 0.8) cy.zoom(0.9);
+    cy.center(cy.getElementById(id));
+  }
+
+  cy.on("tap", "node", event => selectNode(event.target.id()));
+  cy.on("tap", "edge", event => { $("edgeDetails").textContent = edgeDetails(event.target); });
+  cy.on("mouseover", "node", event => {
+    hovered = event.target.id();
+    const node = byId.get(hovered);
+    applyHighlight();
+    showTip(event, node.id + (node.returnType ? "\nВозвращает " + node.returnType : ""));
+  });
+  cy.on("mouseover", "edge", event => showTip(event, edgeDetails(event.target)));
+  cy.on("mouseout", "node, edge", () => {
+    tip.hidden = true;
+    if (hovered !== null) {
+      hovered = null;
+      applyHighlight();
+    }
+  });
+
+  $("toggleBranch").addEventListener("click", () => {
+    if ([...(adjacent.get(selected) || [])].some(id => !visible.has(id))) expanded.add(selected);
+    else expanded.delete(selected);
+    redraw();
+  });
+  $("expandAll").addEventListener("click", () => {
+    for (const node of data.nodes) expanded.add(node.id);
+    if (!autoFocused && paths.size > 200) {
+      $("focus").checked = true;
+      autoFocused = true;
+    }
+    redraw();
+  });
+  $("collapseAll").addEventListener("click", () => {
+    expanded.clear();
+    expanded.add(data.target);
+    selected = data.target;
+    redraw(data.target);
+  });
+  $("fit").addEventListener("click", () => cy.fit(cy.elements(), 32));
+  $("center").addEventListener("click", () => reveal(selected));
+  for (const input of [$("hideInfra"), ...statusFields]) {
+    input.addEventListener("change", () => { filterGraph(); redraw(); });
+  }
+  for (const input of [$("focus"), $("hideLabels"), $("namespace")]) {
+    input.addEventListener("change", applyHighlight);
+  }
+  $("search").addEventListener("input", () => { applyHighlight(); updateSearch(); });
+  $("search").addEventListener("keydown", event => {
+    if (event.key === "Enter") $("searchResults").querySelector("button")?.click();
+  });
+
+  filterGraph();
+  redraw();
+}
 </script>
 </body>
 </html>
-HTML;
+HTML);
     }
 }

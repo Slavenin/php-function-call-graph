@@ -1,0 +1,151 @@
+<?php
+
+declare(strict_types=1);
+
+use PhpCallGraph\Output\Html3dRenderer;
+use PhpCallGraph\Output\JsonRenderer;
+use PhpCallGraph\Web\AnalysisClient;
+use PhpCallGraph\Web\GraphReader;
+
+require dirname(__DIR__) . '/vendor/autoload.php';
+
+function parameter(string $name, string $default = ''): string
+{
+    $value = $_GET[$name] ?? $default;
+
+    if (!is_string($value) || strlen($value) > 500) {
+        throw new InvalidArgumentException('Недопустимый параметр ' . $name . '.');
+    }
+
+    return $value;
+}
+
+function number(string $name, string $default = '', int $min = 1, int $max = PHP_INT_MAX): int
+{
+    $value = filter_var(parameter($name, $default), FILTER_VALIDATE_INT, [
+        'options' => ['min_range' => $min, 'max_range' => $max],
+    ]);
+
+    if ($value === false) {
+        throw new InvalidArgumentException('Недопустимый параметр ' . $name . '.');
+    }
+
+    return $value;
+}
+
+function json(array $data): void
+{
+    header('Content-Type: application/json; charset=utf-8');
+    echo json_encode($data, JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR);
+}
+
+header('Cache-Control: no-store');
+header('X-Content-Type-Options: nosniff');
+
+if ($_SERVER['REQUEST_METHOD'] !== 'GET') {
+    header('Allow: GET');
+    http_response_code(405);
+    json(['error' => 'Используйте GET.']);
+    return;
+}
+
+$engine = 'sqlite';
+try {
+    $action = parameter('action');
+
+    if (!in_array($action, ['apps', 'search', 'entries', 'path', 'neighbors', 'overview'], true)) {
+        throw new InvalidArgumentException('Неизвестный запрос.');
+    }
+
+    $app = parameter('app');
+    $vendor = number('vendor', '1', 0, 1);
+    $analysisUrl = getenv('PHP_CALL_GRAPH_ANALYSIS_URL');
+    $remote = $analysisUrl !== false && $analysisUrl !== '' && !in_array($action, ['apps', 'search'], true);
+    $engine = $remote ? 'networkx' : 'sqlite';
+    header('X-Graph-Engine: ' . $engine);
+    $reader = $remote ? null : new GraphReader(
+        getenv('PHP_CALL_GRAPH_DB') ?: dirname(__DIR__) . '/var/graph/graph.sqlite', $app, $vendor === 1,
+    );
+
+    if ($action === 'apps') {
+        json(['apps' => $reader->apps()]);
+        return;
+    }
+
+    if ($action === 'search') {
+        json(['methods' => $reader->search(parameter('q'))]);
+        return;
+    }
+
+    $target = number('target');
+    $targetName = parameter('targetName');
+    $depth = number('depth', match ($action) {
+        'neighbors' => '1',
+        'overview' => '8',
+        default => '20',
+    }, 0, 32);
+
+    $start = $action === 'path' ? number('start') : null;
+
+    if ($reader === null) {
+        $parameters = ['target' => $target, 'depth' => $depth, 'app' => $app, 'vendor' => $vendor];
+
+        if ($targetName !== '') {
+            $parameters['targetName'] = $targetName;
+        }
+
+        if ($start !== null) {
+            $parameters['start'] = $start;
+        }
+        $result = (new AnalysisClient($analysisUrl))->query($action, $parameters);
+    } else {
+        if ($targetName !== '') {
+            $reader->assertTargetName($target, $targetName);
+        }
+        $result = match ($action) {
+            'entries' => $reader->entries($target, $depth),
+            'path' => $reader->path($start, $target, $depth),
+            'overview' => $reader->overview($target, $depth),
+            default => $reader->neighbors($target, $depth),
+        };
+    }
+
+    if ($action === 'entries') {
+        json($result);
+        return;
+    }
+
+    $overview = $action === 'overview' ? [
+        'entries' => $result['entries'],
+        'highlighted' => $result['highlighted'],
+        'truncated' => $result['truncated'],
+    ] : [];
+
+    if (parameter('view') === '3d' && $result['found']) {
+        $mode = match ($action) {
+            'path', 'overview' => $action,
+            default => 'all',
+        };
+        header('Content-Type: text/html; charset=utf-8');
+        echo (new Html3dRenderer())->render($result['slice'], $mode, $overview);
+        return;
+    }
+
+    $graph = (new JsonRenderer())->toArray($result['slice']);
+    json($graph + ['found' => $result['found'], 'truncated' => $result['truncated']] + $overview);
+} catch (InvalidArgumentException $e) {
+    http_response_code(400);
+    json(['error' => $e->getMessage()]);
+} catch (OutOfBoundsException $e) {
+    http_response_code(404);
+    json(['error' => $e->getMessage()]);
+} catch (DomainException $e) {
+    http_response_code(409);
+    json(['error' => $e->getMessage()]);
+} catch (Throwable $e) {
+    error_log($e->getMessage());
+    http_response_code(503);
+    json(['error' => $engine === 'networkx'
+        ? 'Сервис анализа NetworkX недоступен. Проверьте журнал сервиса analysis.'
+        : 'Индекс недоступен. Проверьте файл SQLite и журнал сервиса.']);
+}

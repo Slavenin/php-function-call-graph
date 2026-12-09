@@ -10,57 +10,76 @@ final class ContainerMapLoader
 {
     /**
      * @param null|callable(string, array<string, mixed>): void $progress
+     * @param list<string> $vendorExcludedPaths
      * @return array<string, string>
      */
-    public function load(string $projectRoot, ?callable $progress = null, bool $includeTests = false): array
+    public function load(string $projectRoot, ?callable $progress = null, bool $includeTests = false, array $vendorExcludedPaths = []): array
     {
         $map = [];
         $progress?->__invoke('message', ['message' => 'Scanning Symfony service metadata']);
 
         $configFiles = [];
-        foreach ($this->serviceConfigDirectories($projectRoot, $includeTests) as $directory) {
+        foreach ($this->serviceConfigDirectories($projectRoot, $includeTests, $vendorExcludedPaths) as $directory) {
             $finder = Finder::create()
                 ->files()
                 ->name('*.xml')
                 ->name('*.yml')
                 ->name('*.yaml')
+                ->exclude('vendor')
                 ->in($directory);
 
+            $prefix = substr($directory, strlen($projectRoot) + 1) . '/';
+            foreach ($vendorExcludedPaths as $path) {
+                if (str_starts_with($path, $prefix)) {
+                    $finder->exclude(substr($path, strlen($prefix)));
+                }
+            }
+
             foreach ($finder as $file) {
-                $configFiles[] = $file->getPathname();
+                $configFiles[$file->getPathname()] = true;
             }
         }
 
         $progress?->__invoke('start', ['phase' => 'Symfony service configs', 'total' => count($configFiles)]);
-        foreach ($configFiles as $path) {
+        foreach (array_keys($configFiles) as $path) {
             $services = str_ends_with($path, '.xml') ? $this->loadXml($path) : $this->loadYaml($path);
             foreach ($services as $id => $class) {
-                $map[$id] = $class;
+                $this->record($map, (string) $id, $class);
             }
             $progress?->__invoke('advance', ['file' => $path]);
         }
         $progress?->__invoke('finish', ['phase' => 'Symfony service configs']);
 
-        foreach ($this->compiledContainerFiles($projectRoot) as $path) {
-            foreach ($this->loadXml($path) as $id => $class) {
-                $map[$id] = $class;
-            }
-        }
+        $unambiguous = array_filter($map, 'is_string');
+        $progress?->__invoke('message', [
+            'message' => sprintf('Discovered %d Symfony service mappings (%d ambiguous)', count($unambiguous), count($map) - count($unambiguous)),
+        ]);
 
-        $progress?->__invoke('message', ['message' => sprintf('Discovered %d Symfony service mappings', count($map))]);
-
-        return $map;
+        return $unambiguous;
     }
 
-    /** @return list<string> */
-    private function serviceConfigDirectories(string $projectRoot, bool $includeTests): array
+    /** @param array<string, string|null> $map */
+    private function record(array &$map, string $id, ?string $class): void
+    {
+        if (!array_key_exists($id, $map)) {
+            $map[$id] = $class;
+        } elseif ($map[$id] !== null && ($class === null || strcasecmp($map[$id], $class) !== 0)) {
+            $map[$id] = null;
+        }
+    }
+
+    /**
+     * @param list<string> $vendorExcludedPaths
+     * @return list<string>
+     */
+    private function serviceConfigDirectories(string $projectRoot, bool $includeTests, array $vendorExcludedPaths): array
     {
         $directories = [];
         $finder = Finder::create()
             ->directories()
             ->ignoreDotFiles(true)
             ->ignoreVCS(true)
-            ->exclude(['vendor', 'node_modules'])
+            ->exclude(['vendor', 'node_modules', ...$vendorExcludedPaths])
             ->notPath('#(^|/)var/cache(/|$)#')
             ->notPath('#(^|/)var/log(/|$)#')
             ->path('#(^|/)Resources(/config)?$#')
@@ -81,7 +100,16 @@ final class ContainerMapLoader
             $projectRoot . '/app/config',
             $projectRoot . '/config',
         ] as $directory) {
-            if (is_dir($directory)) {
+            $relative = substr($directory, strlen($projectRoot) + 1);
+            $isVendor = false;
+            foreach ($vendorExcludedPaths as $path) {
+                if (str_starts_with($relative . '/', $path . '/')) {
+                    $isVendor = true;
+                    break;
+                }
+            }
+
+            if (!$isVendor && is_dir($directory)) {
                 $directories[] = $directory;
             }
         }
@@ -90,7 +118,7 @@ final class ContainerMapLoader
     }
 
     /** @return list<string> */
-    private function compiledContainerFiles(string $projectRoot): array
+    public function compiledContainerFiles(string $projectRoot): array
     {
         $cacheDir = $projectRoot . '/var/cache';
         if (!is_dir($cacheDir)) {
@@ -115,7 +143,7 @@ final class ContainerMapLoader
         return $files;
     }
 
-    /** @return array<string, string> */
+    /** @return array<string, string|null> */
     private function loadXml(string $file): array
     {
         $xml = @simplexml_load_file($file);
@@ -124,26 +152,27 @@ final class ContainerMapLoader
         }
 
         $map = [];
-        foreach ($xml->xpath('//service[@id]') ?: [] as $service) {
+        $services = $xml->xpath('//*[local-name()="services"]/*[local-name()="service"][@id]') ?: [];
+        foreach ($services as $service) {
             $id = (string) $service['id'];
             $class = (string) $service['class'];
             if ($id !== '' && $class !== '') {
-                $map[$id] = ltrim($class, '\\');
+                $this->record($map, $id, ltrim($class, '\\'));
             }
         }
 
-        foreach ($xml->xpath('//service[@alias]') ?: [] as $service) {
+        foreach ($services as $service) {
             $id = (string) $service['id'];
             $alias = (string) $service['alias'];
-            if ($id !== '' && $alias !== '' && isset($map[$alias])) {
-                $map[$id] = $map[$alias];
+            if ($id !== '' && $alias !== '' && array_key_exists($alias, $map)) {
+                $this->record($map, $id, $map[$alias]);
             }
         }
 
         return $map;
     }
 
-    /** @return array<string, string> */
+    /** @return array<string, string|null> */
     private function loadYaml(string $file): array
     {
         $lines = @file($file, FILE_IGNORE_NEW_LINES);
@@ -153,18 +182,37 @@ final class ContainerMapLoader
 
         $map = [];
         $currentId = null;
+        $inServices = false;
+        $serviceIndent = null;
         foreach ($lines as $line) {
             $line = preg_replace('/\s+#.*$/', '', $line) ?? $line;
-            if (preg_match('/^\s{2,}([A-Za-z0-9_.\\\\:-]+):\s*(?:\{.*class:\s*([A-Za-z0-9_\\\\]+).*\})?\s*$/', $line, $match)) {
+            if (trim($line) === '' || str_starts_with(ltrim($line), '#')) {
+                continue;
+            }
+            if ($line[0] !== ' ') {
+                $inServices = rtrim($line) === 'services:';
+                $serviceIndent = null;
+                $currentId = null;
+                continue;
+            }
+            if (!$inServices) {
+                continue;
+            }
+            $indent = strspn($line, ' ');
+            $serviceIndent ??= $indent;
+            if ($indent === $serviceIndent) {
+                $currentId = null;
+            }
+            if ($indent === $serviceIndent && preg_match('/^\s+([A-Za-z0-9_.\\\\:-]+):\s*(?:\{.*class:\s*([A-Za-z0-9_\\\\]+).*\})?\s*$/', $line, $match)) {
                 $currentId = trim($match[1], '\'"');
                 if (isset($match[2]) && $match[2] !== '') {
-                    $map[$currentId] = ltrim($match[2], '\\');
+                    $this->record($map, $currentId, ltrim($match[2], '\\'));
                 }
                 continue;
             }
 
             if ($currentId !== null && preg_match('/^\s+class:\s*["\']?([A-Za-z0-9_\\\\]+)["\']?/', $line, $match)) {
-                $map[$currentId] = ltrim($match[1], '\\');
+                $this->record($map, $currentId, ltrim($match[1], '\\'));
             }
         }
 

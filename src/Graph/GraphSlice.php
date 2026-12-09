@@ -19,14 +19,13 @@ final class GraphSlice
     ) {
     }
 
-    public static function around(CallGraph $graph, string $target, int $depth, bool $showInfrastructure): self
+    public static function around(CallGraph $graph, string $target, int $depth, bool $showInfrastructure, int $vendorDepth = 1): self
     {
         if (!isset($graph->nodes[$target])) {
             $target = self::findCaseInsensitive($graph, $target) ?? $target;
         }
 
         $nodeIds = [];
-        $edgeKeys = [];
         $edges = [];
 
         if (!isset($graph->nodes[$target])) {
@@ -34,8 +33,8 @@ final class GraphSlice
         }
 
         $nodeIds[$target] = true;
-        self::walk($graph, $target, $depth, true, $showInfrastructure, $nodeIds, $edgeKeys, $edges);
-        self::walk($graph, $target, $depth, false, $showInfrastructure, $nodeIds, $edgeKeys, $edges);
+        self::walk($graph, $target, $depth, true, $showInfrastructure, $vendorDepth, $nodeIds, $edges);
+        self::walk($graph, $target, $depth, false, $showInfrastructure, $vendorDepth, $nodeIds, $edges);
 
         $nodes = [];
         foreach (array_keys($nodeIds) as $nodeId) {
@@ -49,7 +48,6 @@ final class GraphSlice
 
     /**
      * @param array<string, true> $nodeIds
-     * @param array<string, true> $edgeKeys
      * @param array<string, GraphEdge> $edges
      */
     private static function walk(
@@ -58,16 +56,18 @@ final class GraphSlice
         int $depth,
         bool $forward,
         bool $showInfrastructure,
+        int $vendorDepth,
         array &$nodeIds,
-        array &$edgeKeys,
         array &$edges,
     ): void {
         $queue = new \SplQueue();
-        $queue->enqueue([$start, 0]);
-        $visited = [$start => true];
+        $startVendorDepth = (int) $graph->nodes[$start]->vendor;
+        $queue->enqueue([$start, 0, $startVendorDepth]);
+        $fewestVendorSteps = [$start => $startVendorDepth];
 
         while (!$queue->isEmpty()) {
-            [$node, $level] = $queue->dequeue();
+            [$node, $level, $vendorSteps] = $queue->dequeue();
+
             if ($level >= $depth) {
                 continue;
             }
@@ -76,24 +76,27 @@ final class GraphSlice
             foreach ($nextEdges as $edge) {
                 $next = $forward ? $edge->to : $edge->from;
                 $nextInfo = $graph->nodes[$next] ?? null;
+
                 if ($nextInfo === null) {
                     continue;
                 }
 
-                $nodeIds[$next] = true;
-                $key = $edge->from . "\0" . $edge->to . "\0" . $edge->line;
-                if (!isset($edgeKeys[$key])) {
-                    $edgeKeys[$key] = true;
-                    $edges[$key] = $edge;
-                }
+                $nextVendorSteps = $nextInfo->vendor ? $vendorSteps + 1 : 0;
 
-                if ($nextInfo->infrastructure && !$showInfrastructure) {
+                if ($nextVendorSteps > $vendorDepth) {
                     continue;
                 }
 
-                if (!isset($visited[$next])) {
-                    $visited[$next] = true;
-                    $queue->enqueue([$next, $level + 1]);
+                $nodeIds[$next] = true;
+                $edges[$edge->key()] ??= $edge;
+
+                if ($nextInfo->infrastructure && !$nextInfo->vendor && !$showInfrastructure) {
+                    continue;
+                }
+
+                if ($nextVendorSteps < ($fewestVendorSteps[$next] ?? PHP_INT_MAX)) {
+                    $fewestVendorSteps[$next] = $nextVendorSteps;
+                    $queue->enqueue([$next, $level + 1, $nextVendorSteps]);
                 }
             }
         }

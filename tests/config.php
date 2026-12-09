@@ -1,0 +1,146 @@
+<?php
+
+declare(strict_types=1);
+
+require dirname(__DIR__) . '/vendor/autoload.php';
+
+use Symfony\Component\Yaml\Yaml;
+
+function expect(bool $passed, string $message): void
+{
+    if (!$passed) {
+        throw new RuntimeException($message);
+    }
+}
+
+$root = sys_get_temp_dir() . '/call-graph-config-' . bin2hex(random_bytes(6));
+$project = $root . '/project';
+$settings = $root . '/settings';
+mkdir($project, 0700, true);
+mkdir($settings, 0700);
+
+try {
+    $from = 'YamlFixture\Workflow::run';
+    $to = 'YamlFixture\Workflow::first';
+    $source = <<<'PHP'
+        <?php
+        namespace YamlFixture;
+        final class Workflow
+        {
+            public function run(): void { $this->first(); }
+            private function first(): void { $this->leaf(); }
+            private function leaf(): void {}
+        }
+        PHP;
+    file_put_contents($project . '/Workflow.php', $source);
+    $record = static fn (int $hits): string => "PHP Call Graph evidence v1\n"
+        . json_encode([$from, $to, $project . '/Workflow.php', 5, $hits], JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR) . "\n";
+    file_put_contents($root . '/observed.pcg', $record(7));
+
+    $run = static function (array $args, ?string $cwd = null) use ($root): array {
+        $command = [PHP_BINARY, dirname(__DIR__) . '/bin/php-call-graph', ...$args];
+        $process = proc_open($command, [1 => ['pipe', 'w'], 2 => ['redirect', 1]], $pipes, $cwd ?? $root);
+        expect(is_resource($process), 'Could not start CLI.');
+        $output = stream_get_contents($pipes[1]);
+        fclose($pipes[1]);
+
+        return [proc_close($process), $output];
+    };
+    $yaml = $settings . '/sample.yaml';
+    file_put_contents($yaml, Yaml::dump([
+        'project' => '../project',
+        'format' => 'json',
+        'method' => $from,
+        'out' => 'graph.json',
+        'depth' => 3,
+        'trace' => ['../missing.pcg'],
+        'progress' => false,
+        'cache' => false,
+    ]));
+    file_put_contents($settings . '/sample.local.yaml', "depth: 1\ntrace: []\nvendor_dir: missing\n");
+    file_put_contents($settings . '/call-graph.local.yaml', "different_config: true\n");
+    $graph = static fn (string $file): array => json_decode(file_get_contents($file), true, flags: JSON_THROW_ON_ERROR);
+
+    [$status, $output] = $run(['-csettings/sample.yaml', '--no-include-vendor']);
+    expect($status === 0, 'Use config and its matching overlay from another directory: ' . $output);
+    $data = $graph($settings . '/graph.json');
+    expect($data['target'] === $from && count($data['nodes']) === 2, 'Local depth and relative paths should apply.');
+    expect($data['edges'][0]['evidence'] === 'static', 'An empty local trace list should clear the inherited list.');
+
+    [$status, $output] = $run(['--config=' . $yaml, $to, '-d2', '-ooverride.json', '-fjson', '--trace=observed.pcg', '--no-include-vendor']);
+    expect($status === 0, 'CLI options and target should override YAML: ' . $output);
+    $data = $graph($root . '/override.json');
+    expect($data['target'] === $to && count($data['nodes']) === 3, 'CLI target and depth should apply.');
+    expect(in_array('confirmed', array_column($data['edges'], 'evidence'), true), 'Explicit trace should replace the local list and resolve from cwd.');
+
+    [$status, $output] = $run(['--config=' . $yaml, '--out=' . $yaml, '--no-include-vendor']);
+    expect($status === 2 && str_contains($output, 'distinct from all inputs'), 'A graph cannot overwrite its configuration.');
+
+    $sqliteConfig = $settings . '/sqlite.yaml';
+    $sqliteOut = $settings . '/protected.sqlite';
+    file_put_contents($sqliteOut, 'old graph');
+    file_put_contents($sqliteConfig, Yaml::dump([
+        'project' => '../project', 'format' => 'sqlite', 'out' => 'protected.sqlite',
+        'app_containers' => ['app' => 'missing.xml'],
+    ]));
+    [$status, $output] = $run(['--config=' . $sqliteConfig, '-fjson', $from]);
+    $data = $graph($root . '/call-graph.html');
+    expect($status === 0 && $data['target'] === $from && file_get_contents($sqliteOut) === 'old graph',
+        'Switching output format skips SQLite-only settings and preserves SQLite output: ' . $output);
+
+    $auto = $project . '/call-graph.yaml';
+    $local = $project . '/call-graph.local.yaml';
+    file_put_contents($local, Yaml::dump(['format' => 'json', 'method' => $from, 'out' => 'local.json']));
+    [$status, $output] = $run(['--project=' . $project]);
+    expect($status === 0 && $graph($project . '/local.json')['target'] === $from,
+        'The ignored local file also works without a shared config: ' . $output);
+    [$status, $output] = $run(['--config=' . $auto]);
+    expect($status === 2 && str_contains($output, 'Cannot read config file'), 'An explicit missing config must not fall back to local settings.');
+    unlink($local);
+
+    file_put_contents($auto, "unrecognized: true\n");
+    [$status, $output] = $run(['--project=' . $project]);
+    expect($status === 2 && str_contains($output, 'Unknown config option: unrecognized'), 'Invalid automatic config in --project should fail.');
+    [$status, $output] = $run(['--project=' . $project, '--no-config', '--format=json', '--out=no-config.json', $from]);
+    expect($status === 0 && is_file($root . '/no-config.json'), '--no-config restores CLI-only behavior: ' . $output);
+
+    $script = <<<'PHP'
+        <?php
+        if ($argv[1] !== 'with spaces') {
+            exit(9);
+        }
+        $directories = explode(PATH_SEPARATOR, getenv('PHP_INI_SCAN_DIR'));
+        file_put_contents('ran-tests', 'yes');
+        file_put_contents(end($directories) . '/trace.xt', $argv[2]);
+        PHP;
+    file_put_contents($project . '/trace.php', $script);
+    file_put_contents($local, Yaml::dump([
+        'format' => 'sqlite',
+        'out' => 'graph.sqlite',
+        'progress' => false,
+        'cache' => false,
+        'tests' => ['enabled' => true, 'command' => [PHP_BINARY, '-n', 'trace.php', 'with spaces', $record(3)]],
+    ]));
+    unlink($auto);
+    $marker = $project . '/ran-tests';
+    [$status, $output] = $run([], $project);
+    expect($status === 2 && str_contains($output, 'Use --run') && !is_file($marker), 'Automatic discovery must not run a project command.');
+    file_put_contents($auto, "tests:\n  enabled: false\n");
+    [$status, $output] = $run(['--no-run'], $project);
+    expect($status === 0 && !is_file($marker), 'Explicit --no-run builds the static graph: ' . $output);
+    [$status, $output] = $run(['--config=' . $auto]);
+    expect($status === 0 && is_file($marker), 'Explicit config may run its argv list in the project directory: ' . $output);
+    $snapshot = $project . '/graph.sqlite.evidence/run.pcg';
+    expect(file_get_contents($snapshot) === $record(3), 'The configured test run publishes a snapshot.');
+
+    [$status, $output] = $run(['--config=' . $auto, '--run', '--', PHP_BINARY, '-n', 'trace.php', 'with spaces', $record(7)]);
+    expect($status === 0 && file_get_contents($snapshot) === $record(7), 'A custom command after -- overrides configured argv without an empty method: ' . $output);
+} finally {
+    $entries = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);
+    foreach ($entries as $entry) {
+        $entry->isDir() ? rmdir($entry->getPathname()) : unlink($entry->getPathname());
+    }
+    rmdir($root);
+}
+
+echo "YAML config checks passed.\n";

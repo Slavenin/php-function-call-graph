@@ -18,12 +18,20 @@ final class DotRenderer
         }
 
         foreach ($slice->edges as $edge) {
+            $location = $edge->file === '' ? '' : basename($edge->file) . ':' . $edge->line . ' ';
+            $label = $location . ($edge->kind === 'async' ? 'async: ' . $edge->route : $edge->evidence);
+            if ($edge->queue !== null) {
+                $label .= ' (queue: ' . $edge->queue . ')';
+            }
+            if ($edge->hits > 0) {
+                $label .= ' (' . $edge->hits . ')';
+            }
             $lines[] = sprintf(
-                '  "%s" -> "%s" [label="%s:%d"];',
+                '  "%s" -> "%s" [label="%s"%s];',
                 $this->escape($edge->from),
                 $this->escape($edge->to),
-                $this->escape(basename($edge->file)),
-                $edge->line,
+                $this->escape($label),
+                $edge->kind === 'async' ? ', style=dashed' : '',
             );
         }
 
@@ -34,6 +42,6 @@ final class DotRenderer
 
     private function escape(string $value): string
     {
-        return str_replace(['\\', '"'], ['\\\\', '\\"'], $value);
+        return str_replace(['\\', '"', "\r", "\n"], ['\\\\', '\\"', '\\r', '\\n'], $value);
     }
 }

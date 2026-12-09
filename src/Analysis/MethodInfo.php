@@ -31,6 +31,8 @@ final class MethodInfo
         public readonly int $line,
         public readonly bool $infrastructure = false,
         public readonly ?string $returnType = null,
+        public readonly bool $abstract = false,
+        public readonly bool $vendor = false,
     ) {
     }
 }

@@ -18,12 +18,13 @@ final class PhpStanCallCollector
      * @param list<string> $filesToAnalyze Subset of $files to actually extract calls from (the rest are served from cache).
      * @param array<string, array<string, string>> $propertyTypesByClass Types inferred from typed constructor parameters.
      * @param null|callable(string, array<string, mixed>): void $progress
-     * @return CallRecord[]
+     * @param array<string, string> $services
+     * @return array{calls: list<CallRecord>, completed: list<string>}
      */
-    public function collect(string $projectRoot, array $files, array $filesToAnalyze, array $propertyTypesByClass = [], ?callable $progress = null): array
+    public function collect(string $projectRoot, array $files, array $filesToAnalyze, array $propertyTypesByClass = [], ?callable $progress = null, array $services = []): array
     {
         if ($filesToAnalyze === []) {
-            return [];
+            return ['calls' => [], 'completed' => []];
         }
 
         CallStorage::reset();
@@ -33,7 +34,7 @@ final class PhpStanCallCollector
         $container = $containerFactory->create(
             sys_get_temp_dir() . '/php-call-graph/phpstan-' . substr(sha1($projectRoot), 0, 12),
             $this->configFiles($projectRoot),
-            [$projectRoot],
+            $files,
             [$projectRoot],
             [],
             CommandHelper::DEFAULT_LEVEL,
@@ -51,7 +52,7 @@ final class PhpStanCallCollector
         $this->useRichParser($container, $fileAnalyser);
 
         $ruleRegistry = new SimpleRuleRegistry([
-            new MethodCallRule($propertyTypesByClass),
+            new MethodCallRule($propertyTypesByClass, $services),
             new StaticCallRule(),
             new NewRule(),
             new FunctionCallRule(),
@@ -60,11 +61,24 @@ final class PhpStanCallCollector
         $collectorRegistry = new CollectorRegistry([]);
         $analysedFiles = array_fill_keys($files, true);
 
+        $completed = [];
         $progress?->__invoke('start', ['phase' => 'PHPStan pass: calls', 'total' => count($filesToAnalyze)]);
         foreach ($filesToAnalyze as $file) {
             $progress?->__invoke('current', ['file' => $file]);
             try {
-                $fileAnalyser->analyseFile($file, $analysedFiles, $ruleRegistry, $collectorRegistry, null);
+                $result = $fileAnalyser->analyseFile($file, $analysedFiles, $ruleRegistry, $collectorRegistry, null);
+                $failure = null;
+                foreach ($result->getErrors() as $error) {
+                    if (str_starts_with($error->getIdentifier() ?? '', 'phpstan.')) {
+                        $failure = $error->getMessage();
+                        break;
+                    }
+                }
+                if ($failure === null) {
+                    $completed[] = $file;
+                } else {
+                    $progress?->__invoke('message', ['message' => sprintf('PHPStan could not finish %s: %s', $file, $failure)]);
+                }
             } catch (\Throwable $exception) {
                 $progress?->__invoke('message', ['message' => sprintf('PHPStan skipped %s: %s', $file, $exception->getMessage())]);
             }
@@ -72,7 +86,7 @@ final class PhpStanCallCollector
         }
         $progress?->__invoke('finish', ['phase' => 'PHPStan pass: calls']);
 
-        return CallStorage::all();
+        return ['calls' => CallStorage::all(), 'completed' => $completed];
     }
 
     /**

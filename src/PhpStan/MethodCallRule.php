@@ -6,6 +6,7 @@ namespace PhpCallGraph\PhpStan;
 
 use PHPStan\Analyser\Scope;
 use PHPStan\Rules\Rule;
+use PHPStan\Type\ObjectType;
 use PhpParser\Node;
 use PhpParser\Node\Expr;
 use PhpParser\Node\Expr\MethodCall;
@@ -17,9 +18,12 @@ final class MethodCallRule implements Rule
 {
     /**
      * @param array<string, array<string, string>> $propertyTypesByClass
+     * @param array<string, string> $services
      */
-    public function __construct(private readonly array $propertyTypesByClass = [])
-    {
+    public function __construct(
+        private readonly array $propertyTypesByClass = [],
+        private readonly array $services = [],
+    ) {
     }
 
     public function getNodeType(): string
@@ -44,9 +48,10 @@ final class MethodCallRule implements Rule
 
         $classes = TypeClassNames::get($scope->getType($node->var));
         if ($classes === []) {
-            $propertyType = $this->propertyTypeFromConstructor($node->var, $scope);
-            if ($propertyType !== null) {
-                $classes[] = $propertyType;
+            $fallback = $this->propertyTypeFromConstructor($node->var, $scope)
+                ?? $this->serviceType($node->var, $scope);
+            if ($fallback !== null) {
+                $classes[] = $fallback;
             }
         }
 
@@ -66,6 +71,27 @@ final class MethodCallRule implements Rule
         }
 
         return [];
+    }
+
+    private function serviceType(Expr $receiver, Scope $scope): ?string
+    {
+        if ($this->services === [] || !$receiver instanceof MethodCall
+            || !$receiver->name instanceof Node\Identifier || strcasecmp($receiver->name->toString(), 'get') !== 0
+        ) {
+            return null;
+        }
+
+        $argument = $receiver->args[0] ?? null;
+        if (!$argument instanceof Node\Arg || $argument->unpack || $argument->name !== null
+            || !$argument->value instanceof Node\Scalar\String_
+        ) {
+            return null;
+        }
+
+        $class = $this->services[$argument->value->value] ?? null;
+        $container = new ObjectType('Symfony\Component\DependencyInjection\ContainerInterface');
+
+        return $class !== null && $container->isSuperTypeOf($scope->getType($receiver->var))->yes() ? $class : null;
     }
 
     /**

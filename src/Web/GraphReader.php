@@ -1,0 +1,420 @@
+<?php
+
+declare(strict_types=1);
+
+namespace PhpCallGraph\Web;
+
+use DomainException;
+use OutOfBoundsException;
+use PDO;
+use PhpCallGraph\Analysis\MethodInfo;
+use PhpCallGraph\Graph\GraphEdge;
+use PhpCallGraph\Graph\GraphSlice;
+use RuntimeException;
+
+final class GraphReader
+{
+    private const BATCH = 250;
+    private const SEARCH_LIMIT = 20;
+    private const ENTRY_LIMIT = 150;
+    private const WALK_LIMIT = 20000;
+    private const SLICE_LIMIT = 250;
+    private const EDGE_LIMIT = 1000;
+    private const OVERVIEW_NODES = 2000;
+    private const OVERVIEW_EDGES = 6000;
+
+    private readonly PDO $db;
+
+    public function __construct(string $file, private readonly string $app = '', private readonly bool $vendor = true)
+    {
+        if (!is_file($file) || !is_readable($file)) {
+            throw new RuntimeException('Graph database is unavailable.');
+        }
+
+        $this->db = new PDO('sqlite:' . $file, options: [PDO::SQLITE_ATTR_OPEN_FLAGS => PDO::SQLITE_OPEN_READONLY]);
+
+        if ($app !== '' && !in_array($app, $this->apps(), true)) {
+            throw new OutOfBoundsException('Приложение отсутствует в индексе.');
+        }
+    }
+
+    /** @return list<string> */
+    public function apps(): array
+    {
+        return $this->db->query("SELECT app FROM apps WHERE app <> '' ORDER BY app")->fetchAll(PDO::FETCH_COLUMN);
+    }
+
+    public function assertTargetName(int $target, string $name): void
+    {
+        if ($this->method($target)['name'] !== $name) {
+            throw new DomainException('Индекс обновился. Найдите метод заново.');
+        }
+    }
+
+    /** @return list<array<string, mixed>> */
+    public function search(string $term): array
+    {
+        $term = ltrim(trim($term), '\\');
+
+        if ($term === '') {
+            return [];
+        }
+
+        $allowed = $this->allowed('m');
+        $stmt = $this->db->prepare(
+            'SELECT m.* FROM methods m WHERE ' . $allowed . '
+             AND instr(lower(m.name), lower(:term)) > 0
+             ORDER BY CASE WHEN m.name = :term COLLATE NOCASE THEN 0
+                           WHEN instr(lower(m.name), lower(:term)) = 1 THEN 1 ELSE 2 END,
+                      length(m.name), m.name
+             LIMIT ' . self::SEARCH_LIMIT,
+        );
+        $stmt->execute(['app' => $this->app, 'term' => $term]);
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /** @return array{entries: list<array<string, mixed>>, truncated: bool} */
+    public function entries(int $target, int $depth): array
+    {
+        $this->method($target);
+        [$distance, , $truncated] = $this->walk($target, $depth, reverse: true);
+        $entries = $this->entriesWithin($distance);
+
+        return [
+            'entries' => array_slice($entries, 0, self::ENTRY_LIMIT),
+            'truncated' => $truncated || count($entries) > self::ENTRY_LIMIT,
+        ];
+    }
+
+    /** @param array<int, int> $distance */
+    private function entriesWithin(array $distance): array
+    {
+        $entries = [];
+        foreach (array_chunk(array_keys($distance), self::BATCH) as $ids) {
+            $stmt = $this->db->prepare(
+                "SELECT DISTINCT m.id, m.name, m.vendor, e.kind, e.label FROM entries e JOIN methods m ON m.id = e.method
+                 WHERE e.app IN ('', ?) AND e.method IN (" . self::placeholders($ids) . ')',
+            );
+            $stmt->execute([$this->app, ...$ids]);
+            foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $entry) {
+                $entries[] = $entry + ['distance' => $distance[$entry['id']]];
+            }
+        }
+        usort($entries, static fn (array $a, array $b): int =>
+            [$a['distance'], $a['name'], $a['kind'], $a['label']] <=> [$b['distance'], $b['name'], $b['kind'], $b['label']],
+        );
+
+        return $entries;
+    }
+
+    /** @return array{slice: GraphSlice, truncated: bool, found: bool} */
+    public function path(int $start, int $target, int $depth): array
+    {
+        $this->method($start);
+        $targetNode = $this->method($target);
+        [, $next, $truncated] = $this->walk($target, $depth, reverse: true, stop: $start);
+
+        if ($start !== $target && !isset($next[$start])) {
+            return ['slice' => new GraphSlice($targetNode['name'], [], []), 'truncated' => $truncated, 'found' => false];
+        }
+
+        $ids = [$start];
+        $edges = [];
+        for ($id = $start; $id !== $target; $id = $next[$id]['dst']) {
+            $edges[] = $next[$id];
+            $ids[] = $next[$id]['dst'];
+        }
+
+        return ['slice' => $this->slice($targetNode['name'], $ids, $edges), 'truncated' => false, 'found' => true];
+    }
+
+    /** @return array{slice: GraphSlice, truncated: bool, found: bool} */
+    public function neighbors(int $target, int $depth): array
+    {
+        $targetNode = $this->method($target);
+        $ids = [$target => true];
+        $edges = [];
+        $truncated = false;
+        foreach ([false, true] as $reverse) {
+            [, , $limited, $rows] = $this->walk($target, $depth, reverse: $reverse, collect: true);
+            $fits = self::appendEdges($ids, $edges, $rows, self::SLICE_LIMIT, self::EDGE_LIMIT);
+            $truncated = $truncated || $limited || !$fits;
+        }
+
+        return ['slice' => $this->slice($targetNode['name'], array_keys($ids), $edges), 'truncated' => $truncated, 'found' => true];
+    }
+
+    /** @return array{slice: GraphSlice, entries: list<array>, highlighted: list<int>, truncated: bool, found: bool} */
+    public function overview(int $target, int $depth): array
+    {
+        $targetNode = $this->method($target);
+        [$toTarget, , $reverseLimited, $incoming] = $this->walk(
+            $target, $depth, reverse: true, collect: true, nodeLimit: self::OVERVIEW_NODES, edgeLimit: self::OVERVIEW_EDGES,
+        );
+        [, , $forwardLimited, $outgoing] = $this->walk(
+            $target, $depth, reverse: false, collect: true, nodeLimit: self::OVERVIEW_NODES, edgeLimit: self::OVERVIEW_EDGES,
+        );
+        $entries = $this->entriesWithin($toTarget);
+        $ids = array_fill_keys(array_keys($toTarget), true);
+        $edges = $incoming;
+        $fits = self::appendEdges($ids, $edges, $outgoing, self::OVERVIEW_NODES, self::OVERVIEW_EDGES);
+        $fromEntry = self::distancesFromEntries($entries, $incoming, $target, $depth);
+        $highlighted = [];
+        $offset = 0;
+        foreach ($edges as $key => $edge) {
+            [$src, $dst] = [$edge['src'], $edge['dst']];
+
+            if (isset($incoming[$key], $fromEntry[$src], $toTarget[$dst]) && $src !== $target && $src !== $dst
+                && $fromEntry[$src] + 1 + $toTarget[$dst] <= $depth) {
+                $highlighted[] = $offset;
+            }
+            ++$offset;
+        }
+
+        return [
+            'slice' => $this->slice($targetNode['name'], array_keys($ids), $edges),
+            'entries' => $entries,
+            'highlighted' => $highlighted,
+            'truncated' => $reverseLimited || $forwardLimited || !$fits,
+            'found' => true,
+        ];
+    }
+
+    /** @return array<int, int> */
+    private static function distancesFromEntries(array $entries, array $incoming, int $target, int $depth): array
+    {
+        $next = [];
+        foreach ($incoming as $edge) {
+            $next[$edge['src']][$edge['dst']] = true;
+        }
+        $seen = array_fill_keys(array_column($entries, 'id'), 0);
+        $queue = new \SplQueue();
+        foreach (array_keys($seen) as $id) {
+            $queue->enqueue($id);
+        }
+        while (!$queue->isEmpty()) {
+            $id = $queue->dequeue();
+
+            if ($id === $target || $seen[$id] >= $depth) {
+                continue;
+            }
+            foreach ($next[$id] ?? [] as $dst => $_) {
+                if (!isset($seen[$dst])) {
+                    $seen[$dst] = $seen[$id] + 1;
+                    $queue->enqueue($dst);
+                }
+            }
+        }
+
+        return $seen;
+    }
+
+    private static function appendEdges(array &$ids, array &$edges, array $rows, int $nodeLimit, int $edgeLimit): bool
+    {
+        $fits = true;
+        foreach ($rows as $key => $row) {
+            if (isset($edges[$key])) {
+                continue;
+            }
+            $new = array_diff_key([$row['src'] => true, $row['dst'] => true], $ids);
+
+            if (count($ids) + count($new) > $nodeLimit || count($edges) >= $edgeLimit) {
+                $fits = false;
+                continue;
+            }
+
+            $ids += $new;
+            $edges[$key] = $row;
+        }
+
+        return $fits;
+    }
+
+    /**
+     * @return array{array<int, int>, array<int, array>, bool, array<string, array>}
+     */
+    private function walk(
+        int $target,
+        int $depth,
+        bool $reverse,
+        ?int $stop = null,
+        bool $collect = false,
+        ?int $nodeLimit = null,
+        int $edgeLimit = self::EDGE_LIMIT,
+    ): array {
+        $seen = [$target => 0];
+        $frontier = [$target];
+        $next = $edges = [];
+        $truncated = false;
+        $endpoint = $reverse ? 'src' : 'dst';
+        $nodeLimit ??= $collect ? self::SLICE_LIMIT : self::WALK_LIMIT;
+
+        if ($stop === $target) {
+            return [$seen, $next, false, $edges];
+        }
+
+        for ($level = 0; $frontier !== [] && $level <= $depth; ++$level) {
+            $following = [];
+            foreach (array_chunk($frontier, self::BATCH) as $batch) {
+                foreach ($this->incident($batch, $reverse) as $edge) {
+                    $id = $edge[$endpoint];
+
+                    if ($level === $depth) {
+                        if (!isset($seen[$id])) {
+                            $truncated = true;
+                            break 3;
+                        }
+                        continue;
+                    }
+
+                    if (!isset($seen[$id])) {
+                        if (count($seen) === $nodeLimit) {
+                            return [$seen, $next, true, $edges];
+                        }
+                        $seen[$id] = $level + 1;
+                        $next[$id] = $edge;
+
+                        if ($id === $stop) {
+                            return [$seen, $next, false, $edges];
+                        }
+                        $following[] = $id;
+                    }
+
+                    if ($collect) {
+                        $edges[self::edgeKey($edge)] ??= $edge;
+
+                        if (count($edges) === $edgeLimit) {
+                            return [$seen, $next, true, $edges];
+                        }
+                    }
+                }
+            }
+            $frontier = $following;
+        }
+
+        return [$seen, $next, $truncated, $edges];
+    }
+
+    /** @param list<int> $ids */
+    private function incident(array $ids, bool $reverse): iterable
+    {
+        [$from, $to] = $reverse ? ['dst', 'src'] : ['src', 'dst'];
+        $params = ['app' => $this->app];
+        $marks = [];
+        foreach ($ids as $index => $id) {
+            $params['m' . $index] = $id;
+            $marks[] = ':m' . $index;
+        }
+        $marks = implode(',', $marks);
+        $allowed = $this->allowed('next');
+        $adjacency = "JOIN methods next ON next.id = e.$to JOIN methods current ON current.id = e.$from";
+        $connected = "e.$from IN ($marks) AND $allowed AND (next.vendor = 0 OR current.vendor = 0)";
+        $stmt = $this->db->prepare(
+            "SELECT e.src AS src, e.dst AS dst, e.file AS file, e.line AS line, e.evidence, e.hits,
+                    'call' AS kind, NULL AS route, NULL AS queue
+             FROM calls e $adjacency
+             WHERE $connected AND (e.evidence <> 'static' OR NOT EXISTS (
+               SELECT 1 FROM excluded x WHERE x.app IN ('', :app) AND x.src = e.src AND x.dst = e.dst
+               AND x.file = e.file AND x.line = e.line
+             ))
+             UNION ALL
+             SELECT e.src, e.dst, e.file, e.line, 'static', 0, 'async', e.route, e.queue
+             FROM async e $adjacency WHERE e.app IN ('', :app) AND $connected
+             ORDER BY src, dst, line, file, route",
+        );
+        $stmt->execute($params);
+        while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
+            yield $row;
+        }
+    }
+
+    private function method(int $id): array
+    {
+        $stmt = $this->db->prepare('SELECT m.* FROM methods m WHERE m.id = :id AND ' . $this->allowed('m'));
+        $stmt->execute(['id' => $id, 'app' => $this->app]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        if ($row === false) {
+            throw new OutOfBoundsException('Метод отсутствует в выбранном графе.');
+        }
+
+        return $row;
+    }
+
+    /** @param list<int> $ids */
+    private function slice(string $target, array $ids, array $rows): GraphSlice
+    {
+        $methods = [];
+        foreach (array_chunk($ids, self::BATCH) as $batch) {
+            $stmt = $this->db->prepare('SELECT * FROM methods WHERE id IN (' . self::placeholders($batch) . ')');
+            $stmt->execute($batch);
+            foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+                $methods[$row['id']] = $row;
+            }
+        }
+        return self::sliceFromRows($target, array_map(static fn (int $id): array => $methods[$id], $ids), $rows);
+    }
+
+    /** @param list<array> $methods Ordered method rows with numeric ids. */
+    public static function sliceFromRows(string $target, array $methods, array $rows): GraphSlice
+    {
+        $nodes = [];
+        $names = [];
+        foreach ($methods as $row) {
+            $names[$row['id']] = $row['name'];
+            $split = explode('::', $row['name'], 2);
+            $name = count($split) === 2 ? $split[1] : $split[0];
+            $nodes[$row['name']] = new MethodInfo(
+                $row['name'],
+                count($split) === 2 ? $split[0] : null,
+                $name,
+                $row['file'],
+                $row['line'],
+                (bool) $row['infra'],
+                vendor: (bool) $row['vendor'],
+            );
+        }
+        $edges = [];
+        foreach ($rows as $row) {
+            $from = $names[$row['src']] ?? null;
+            $to = $names[$row['dst']] ?? null;
+
+            if ($from === null || $to === null) {
+                throw new RuntimeException('A graph edge refers to an absent method.');
+            }
+
+            $edges[] = new GraphEdge(
+                $from,
+                $to,
+                $row['route'] ?? $nodes[$to]->name,
+                $row['file'],
+                $row['line'],
+                evidence: $row['evidence'],
+                hits: $row['hits'],
+                kind: $row['kind'],
+                route: $row['route'],
+                queue: $row['queue'],
+            );
+        }
+
+        return new GraphSlice($target, $nodes, $edges);
+    }
+
+    private function allowed(string $alias): string
+    {
+        return "(:app = '' OR NOT EXISTS (SELECT 1 FROM unavailable u WHERE u.app = :app AND u.method = $alias.id))"
+            . ($this->vendor ? '' : " AND $alias.vendor = 0");
+    }
+
+    /** @param list<int> $ids */
+    private static function placeholders(array $ids): string
+    {
+        return implode(',', array_fill(0, count($ids), '?'));
+    }
+
+    private static function edgeKey(array $edge): string
+    {
+        return implode("\0", $edge);
+    }
+}

@@ -1,5 +1,8 @@
 vendor/
+__pycache__/
 var/
 *.html
 *.json
+!/composer.json
+call-graph.local.yaml
 .idea

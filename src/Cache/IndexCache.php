@@ -18,7 +18,7 @@ use PhpCallGraph\PhpStan\CallRecord;
  */
 final class IndexCache
 {
-    private const VERSION = 5;
+    private const VERSION = 7;
 
     private string $dir;
 
@@ -147,7 +147,9 @@ final class IndexCache
             'file' => $method->file,
             'line' => $method->line,
             'infrastructure' => $method->infrastructure,
+            'vendor' => $method->vendor,
             'returnType' => $method->returnType,
+            'abstract' => $method->abstract,
             'paramTypes' => $method->paramTypes,
             'minArgs' => $method->minArgs,
             'variadic' => $method->variadic,
@@ -165,6 +167,8 @@ final class IndexCache
             (int) $data['line'],
             (bool) $data['infrastructure'],
             $data['returnType'] !== null ? (string) $data['returnType'] : null,
+            (bool) $data['abstract'],
+            (bool) ($data['vendor'] ?? false),
         );
         /** @var list<string|null> $paramTypes */
         $paramTypes = $data['paramTypes'] ?? [];

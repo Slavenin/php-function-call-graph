@@ -1,4 +1,31 @@
 services:
+  web:
+    image: ${PHP_CALL_GRAPH_WEB_IMAGE:-php:8.2-cli}
+    depends_on:
+      - analysis
+    working_dir: /app
+    entrypoint: ["php"]
+    command: ["-d", "display_errors=0", "-S", "0.0.0.0:8094", "-t", "public"]
+    ports:
+      - "127.0.0.1:8094:8094"
+    volumes:
+      - ./public:/app/public:ro
+      - ./src:/app/src:ro
+      - ./vendor:/app/vendor:ro
+      - "${PHP_CALL_GRAPH_DB_DIR:-./var/graph}:/graph:ro"
+    environment:
+      PHP_CALL_GRAPH_DB: /graph/graph.sqlite
+      PHP_CALL_GRAPH_ANALYSIS_URL: ${PHP_CALL_GRAPH_ANALYSIS_URL-http://analysis:8095}
+      XDEBUG_MODE: "off"
+
+  analysis:
+    build: ./analysis
+    read_only: true
+    volumes:
+      - "${PHP_CALL_GRAPH_DB_DIR:-./var/graph}:/graph:ro"
+    environment:
+      PHP_CALL_GRAPH_DB: /graph/graph.sqlite
+
   php:
     build:
       context: .
@@ -7,14 +34,19 @@ services:
         RUN apt-get update \
           && apt-get install -y --no-install-recommends git unzip \
           && rm -rf /var/lib/apt/lists/*
+        ENV XDEBUG_MODE=off
+        RUN curl -fsSL --retry 3 --max-time 60 https://xdebug.org/files/xdebug-3.5.3.tgz -o /tmp/xdebug.tgz \
+          && echo "f073de91bea046106abf4d6071c963ea71e58571df6ce58948ceca89d121cb2d  /tmp/xdebug.tgz" | sha256sum -c - \
+          && pecl install /tmp/xdebug.tgz \
+          && docker-php-ext-enable xdebug \
+          && php --ri xdebug >/dev/null \
+          && rm /tmp/xdebug.tgz
         COPY --from=composer:2 /usr/bin/composer /usr/local/bin/composer
     working_dir: /app
     volumes:
       - .:/app
       - composer-cache:/tmp/composer-cache
       - callgraph-cache:/cache
-      # To analyze your own project manually, mount it read-only here, e.g.:
-      # - /path/to/your/php-project:/project:ro
     environment:
       COMPOSER_CACHE_DIR: /tmp/composer-cache
       # Persist the per-file analysis cache on a named volume so it survives
@@ -28,6 +60,7 @@ services:
         composer install
         php -l bin/php-call-graph
         find src -name '*.php' -print0 | xargs -0 -n1 php -l
+        php tests/cli.php
         php bin/php-call-graph 'App\Service\OrderService::checkout' \
           --project=tests/fixtures/simple \
           --format=json \

@@ -10,7 +10,13 @@ final class JsonRenderer
 {
     public function render(GraphSlice $slice): string
     {
-        return json_encode([
+        return json_encode($this->toArray($slice), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG
+            | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR) . "\n";
+    }
+
+    public function toArray(GraphSlice $slice): array
+    {
+        return [
             'target' => $slice->target,
             'nodes' => array_map(static fn ($node): array => [
                 'id' => $node->id,
@@ -18,6 +24,7 @@ final class JsonRenderer
                 'file' => $node->file,
                 'line' => $node->line,
                 'infrastructure' => $node->infrastructure,
+                'vendor' => $node->vendor,
                 'returnType' => $node->returnType,
             ], array_values($slice->nodes)),
             'edges' => array_map(static fn ($edge): array => [
@@ -29,8 +36,13 @@ final class JsonRenderer
                 'file' => $edge->file,
                 'line' => $edge->line,
                 'resolved' => $edge->resolved,
+                'evidence' => $edge->evidence,
+                'hits' => $edge->hits,
+                'kind' => $edge->kind,
+                'route' => $edge->route,
+                'queue' => $edge->queue,
             ], $slice->edges),
-        ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+        ];
     }
 
     private static function direction(string $from, string $to, string $target): string
