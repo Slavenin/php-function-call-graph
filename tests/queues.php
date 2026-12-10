@@ -2,7 +2,9 @@
 
 declare(strict_types=1);
 
+use PhpCallGraph\Analysis\ComposerVendors;
 use PhpCallGraph\Analysis\ProjectIndexer;
+use PhpCallGraph\Output\SqliteWriter;
 use PhpCallGraph\Symfony\CompiledContainer;
 
 require dirname(__DIR__) . '/vendor/autoload.php';
@@ -18,6 +20,7 @@ $project = sys_get_temp_dir() . '/call-graph-queues-' . bin2hex(random_bytes(6))
 mkdir($project, 0700);
 $source = $project . '/fixture.php';
 $dump = $project . '/Container.xml';
+$cacheDir = $project . '/cache';
 
 try {
     file_put_contents($source, <<<'PHP'
@@ -46,6 +49,12 @@ final class Ambiguous
 final class Unknown
 {
     public function __construct(private Handler $queue) {}
+    public function publish(): void { $this->queue->process(); }
+}
+final class Reassigned
+{
+    public function __construct(private Handler $queue) {}
+    public function changeHandler(Handler $handler): void { $this->queue = $handler; }
     public function publish(): void { $this->queue->process(); }
 }
 PHP);
@@ -102,6 +111,9 @@ XML;
     <service id="unknown.sender" class="QueueFixture\Unknown">
       <argument type="service" id="unknown.async"/>
     </service>
+    <service id="reassigned" class="QueueFixture\Reassigned">
+      <argument type="service" id="orders.async"/>
+    </service>
     <service id="duplicate" class="QueueFixture\Handler"/>
     <service id="duplicate" class="QueueFixture\CustomRouter"/>
 XML;
@@ -147,6 +159,53 @@ XML;
     expectSame(true, str_contains(implode(' ', $container->diagnostics()), 'unsupported .async'), 'A router in a similarly named bundle is rejected');
     expectSame(true, str_contains(implode(' ', $container->diagnostics()), 'ambiguous proxy'), 'Ambiguous bindings and calls are reported');
 
+    $indexer = new ProjectIndexer();
+    $cached = $indexer->index($project, false, $services, cacheDir: $cacheDir);
+    $cacheFile = glob($cacheDir . '/index-*/index.sqlite')[0];
+    $output = $cacheDir . '/graph.sqlite';
+    $edgeCount = (new SqliteWriter())->write($output, null, $cached, new ComposerVendors($project, false), $project, ['app' => [$dump, $container]]);
+    $db = new PDO('sqlite:' . $output);
+    $queueRows = $db->query('SELECT m.name, route, queue FROM async JOIN methods m ON m.id = src WHERE app = \'app\' ORDER BY m.name');
+    expectSame(array_map(static fn (string $caller): array => [$caller, 'orders..process', 'physical.checkout.queue'], $expectedCalls), $queueRows->fetchAll(PDO::FETCH_NUM), 'Direct export publishes both compiled RabbitMQ routes.');
+    expectSame(2, (int) $db->query('SELECT count(*) FROM excluded WHERE app = \'app\'')->fetchColumn(), 'Only the two async sites are excluded from the static application graph.');
+    expectSame($edgeCount, (int) $db->query('SELECT count(*) FROM calls')->fetchColumn(), 'Direct export reports its static call count before overlays.');
+    $queueRows = $db = null;
+
+    $callers = static function (array $edges): array {
+        $names = array_column($edges, 'from');
+        sort($names);
+
+        return $names;
+    };
+    rename($source, $source . '.bak');
+
+    try {
+        expectSame($expectedCalls, $callers(iterator_to_array($container->asyncEdges($cached))), 'Fresh declarations already include the PHP facts needed by Symfony');
+    } finally {
+        rename($source . '.bak', $source);
+    }
+
+    $cacheDb = new PDO('sqlite:' . $cacheFile);
+    $cacheDb->exec('UPDATE files SET proxyFacts = NULL');
+    $withoutFacts = $cacheDb->query('SELECT declarations, hash, generation FROM files')->fetchAll(PDO::FETCH_ASSOC);
+    $cached = $indexer->index($project, false, $services, cacheDir: $cacheDir);
+    expectSame($expectedCalls, $callers(iterator_to_array($container->asyncEdges($cached))), 'Legacy cached declarations can be upgraded without changing their edges');
+    expectSame(true, $cacheDb->query('SELECT proxyFacts FROM files')->fetchColumn() !== null, 'The upgraded record includes PHP facts');
+    expectSame($withoutFacts, $cacheDb->query('SELECT declarations, hash, generation FROM files')->fetchAll(PDO::FETCH_ASSOC), 'The upgrade preserves cached declarations and calls');
+    $cacheDb = null;
+
+    $cached = $indexer->index($project, false, $services, cacheDir: $cacheDir);
+    $originalSource = file_get_contents($source);
+    file_put_contents($source, str_replace('$this->queue->process();', '$this->queue->missing();', $originalSource));
+
+    try {
+        expectSame($expectedCalls, $callers(iterator_to_array($container->asyncEdges($cached))), 'A warm index already contains the facts from its source version');
+        $changed = $indexer->index($project, false, $services, cacheDir: $cacheDir);
+        expectSame(['QueueFixture\First::publish'], $callers(iterator_to_array($container->asyncEdges($changed))), 'A changed source file invalidates its Symfony facts with the same container XML');
+    } finally {
+        file_put_contents($source, $originalSource);
+    }
+
     file_put_contents($dump, $wrap($definitions . $fallback));
     $fallbackEdges = iterator_to_array((new CompiledContainer($dump))->asyncEdges($index));
     expectSame(2, count($fallbackEdges), 'The OldSound callback provides a route when the collection is absent');
@@ -158,6 +217,16 @@ XML;
     expectSame([], iterator_to_array($conflicting->asyncEdges($index)), 'Conflicting consumer metadata cannot produce an async edge');
     echo "Queue checks passed\n";
 } finally {
+    if (is_dir($cacheDir)) {
+        $entries = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($cacheDir, FilesystemIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::CHILD_FIRST,
+        );
+        foreach ($entries as $entry) {
+            $entry->isDir() ? rmdir($entry->getPathname()) : unlink($entry->getPathname());
+        }
+        rmdir($cacheDir);
+    }
     unlink($source);
     unlink($dump);
     rmdir($project);

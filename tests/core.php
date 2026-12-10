@@ -87,6 +87,11 @@ XML);
         expectSame(false, in_array($body, $targets('ambiguous'), true), 'Conflicting container definitions do not create an edge');
         expectSame(false, in_array($body, $targets('unrelated'), true), 'An unrelated get() is not treated as a Symfony service lookup');
         expectSame(true, in_array('Could not parse ' . $project . '/broken.php', $messages, true), 'A failed parse is retried');
+
+        if ($run === 0) {
+            expectSame(false, file_exists($project . '/index-cache'), '--no-cache leaves the entire persistent cache untouched');
+        }
+
         if ($run === 2) {
             expectSame(true, in_array('Cache: 1/2 files reused, 0 to (re)analyze', $messages, true), 'Valid files still hit the warm cache');
         }
@@ -94,6 +99,17 @@ XML);
 
     $index = $indexer->index($project, false, [], cacheDir: $project . '/index-cache');
     expectSame(false, in_array($body, array_column($index->methods['Calls\di()']->calls, 'callee'), true), 'Changing service metadata invalidates cached call records');
+    $stan = $project . '/index-cache/.pcg-phpstan';
+    $directories = glob($stan . '/*', GLOB_ONLYDIR);
+    expectSame(1, count($directories), 'Service maps for the same project share a PHPStan cache');
+    expectSame(true, glob($directories[0] . '/cache/*/*.php') !== [], 'PHPStan actually wrote its container to the configured path');
+
+    $other = $project . '/other';
+    mkdir($other);
+    file_put_contents($other . '/fixture.php', '<?php function isolated(): void {}');
+    $indexer->index($other, false, [], cacheDir: $project . '/index-cache');
+    expectSame(2, count(glob($stan . '/*', GLOB_ONLYDIR)), 'Different projects in the same cache directory have separate PHPStan data');
+
     $missing = $project . '/missing.php';
     $failed = (new PhpStanCallCollector())->collect($project, [$missing], [$missing]);
     expectSame([], $failed['completed'], 'PHPStan errors returned without an exception prevent cache writes');

@@ -2,6 +2,10 @@
 
 declare(strict_types=1);
 
+use PhpCallGraph\Console\AnalyzeCommand;
+use Symfony\Component\Console\Input\ArrayInput;
+use Symfony\Component\Console\Output\BufferedOutput;
+
 require dirname(__DIR__) . '/vendor/autoload.php';
 
 function expect(bool $passed, string $message): void
@@ -64,6 +68,7 @@ try {
     $options = ['--app-container=one=One/Container.xml', '--app-container=two=Two/Container.xml'];
     [$status, $output] = $run($options);
     expect($status === 0 && is_file($dbFile), 'SQLite export is usable without a target: ' . $output);
+    expect(str_contains($output, 'Writing static calls directly to SQLite') && !str_contains($output, 'Building adjacency lists'), 'Static SQLite export skips adjacency lists.');
 
     $db = new PDO('sqlite:' . $dbFile);
     expect($db->query('PRAGMA quick_check')->fetchColumn() === 'ok', 'SQLite graph is valid');
@@ -88,7 +93,86 @@ try {
     $line = (int) $db->query('SELECT c.line FROM calls c
         JOIN methods caller ON caller.id = c.src JOIN methods callee ON callee.id = c.dst
         WHERE caller.name = \'Shared\Runner::execute\' AND callee.name = \'One\Handler::process\'')->fetchColumn();
+
+    $emptyEvidence = $root . '/empty.pcg';
+    file_put_contents($emptyEvidence, "PHP Call Graph evidence v1\n");
+    $comparisonFile = $root . '/comparison.sqlite';
+    [$status, $output] = $run([...$options, '--trace=' . $emptyEvidence, '--out=' . $comparisonFile]);
+    expect($status === 0 && str_contains($output, 'Building adjacency lists'), 'Explicit evidence uses the graph builder: ' . $output);
+    $comparison = new PDO('sqlite:' . $comparisonFile);
+    foreach (['methods', 'calls', 'async', 'apps', 'entries', 'excluded', 'unavailable', 'call_groups'] as $table) {
+        expect($db->query("SELECT * FROM $table")->fetchAll(PDO::FETCH_NUM) === $comparison->query("SELECT * FROM $table")->fetchAll(PDO::FETCH_NUM), 'Direct export matches graph export in ' . $table);
+    }
+    $comparison = null;
     $db = null;
+
+    $asyncMap = $root . '/async.json';
+    file_put_contents($asyncMap, json_encode([[
+        'from' => 'Shared\Runner::execute',
+        'to' => 'One\Handler::process',
+        'file' => 'Source.php',
+        'line' => $line,
+        'route' => 'manual',
+    ]], JSON_THROW_ON_ERROR));
+    [$status, $output] = $run([...$options, '--async-map=' . $asyncMap]);
+    expect($status === 0 && str_contains($output, 'Building adjacency lists'), 'An explicit async map uses the graph builder: ' . $output);
+    $db = new PDO('sqlite:' . $dbFile);
+    expect($db->query("SELECT app, route FROM async")->fetchAll(PDO::FETCH_NUM) === [['', 'manual']], 'The explicit route is published.');
+    expect((int) $db->query('SELECT count(*) FROM calls')->fetchColumn() === 1, 'The explicit route replaces only its matched static call.');
+    $db = null;
+    [$status, $output] = $run($options);
+    expect($status === 0 && str_contains($output, 'Writing static calls directly to SQLite'), 'Removing the map restores direct export: ' . $output);
+    $db = new PDO('sqlite:' . $dbFile);
+    expect((int) $db->query('SELECT count(*) FROM async')->fetchColumn() === 0, 'Removing a map clears its old async edge.');
+    expect((int) $db->query('SELECT count(*) FROM calls')->fetchColumn() === 2, 'Removing a map restores the replaced static call.');
+    $db = null;
+
+    $previousDirectory = getcwd();
+    $previousGcSetting = gc_enabled();
+    chdir($root);
+
+    try {
+        foreach ([[true, false], [true, true], [false, false]] as [$initiallyEnabled, $interrupt]) {
+            $initiallyEnabled ? gc_enable() : gc_disable();
+            $report = new class ($interrupt) extends BufferedOutput {
+                public ?bool $duringAnalysis = null;
+                public ?bool $duringExport = null;
+
+                public function __construct(private readonly bool $interrupt)
+                {
+                    parent::__construct();
+                }
+
+                protected function doWrite(string $message, bool $newline): void
+                {
+                    if (str_starts_with($message, 'PHPStan pass: calls: 0/')) {
+                        $this->duringAnalysis = gc_enabled();
+                    }
+
+                    if ($message === 'Writing SQLite graph and application metadata') {
+                        $this->duringExport = gc_enabled();
+
+                        if ($this->interrupt) {
+                            throw new LogicException('fixture interrupted export');
+                        }
+                    }
+                }
+            };
+            $arguments = new ArrayInput(['--format' => 'sqlite', '--project' => $root, '--out' => 'gc.sqlite', '--no-cache' => true]);
+
+            try {
+                expect((new AnalyzeCommand())->run($arguments, $report) === 0 && !$interrupt, 'The fixture export must succeed unless interrupted.');
+            } catch (LogicException $error) {
+                expect($interrupt && $error->getMessage() === 'fixture interrupted export', $error->getMessage());
+            }
+
+            expect($report->duringAnalysis === $initiallyEnabled && $report->duringExport === false, 'Cycle collection is deferred only after PHPStan.');
+            expect(gc_enabled() === $initiallyEnabled, 'The command restores the caller’s cycle collection setting after success or failure.');
+        }
+    } finally {
+        $previousGcSetting ? gc_enable() : gc_disable();
+        chdir($previousDirectory);
+    }
 
     $record = static fn (int $hits): string => "PHP Call Graph evidence v1\n"
         . json_encode(['Shared\Runner::execute', 'One\Handler::process', $root . '/Source.php', $line, $hits], JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR) . "\n";
@@ -106,7 +190,7 @@ try {
     file_put_contents($evidence . '/second.pcg', $record(3));
     foreach ([[], ['--trace=./graph.sqlite.evidence/first.pcg', '--trace-root=' . dirname($root)]] as $args) {
         [$status, $output] = $run([...$options, ...$args]);
-        expect($status === 0 && $observations() === [['confirmed', 5]], 'Rebuilds import both suites once at their saved paths: ' . $output);
+        expect($status === 0 && str_contains($output, 'Building adjacency lists') && $observations() === [['confirmed', 5]], 'Rebuilds import both suites once at their saved paths: ' . $output);
     }
 
     file_put_contents($raw, $record(7));
@@ -123,12 +207,35 @@ try {
     expect($status === 0 && $observations() === [['confirmed', 21]], 'SQLite --run saves observations by default: ' . $output);
     expect(file_get_contents($evidence . '/run.pcg') === $record(11), 'The default snapshot contains only this test run');
 
+    [$status, $output] = $run([$options[0]]);
+    expect($status === 0 && $observations() === [['confirmed', 21]], 'Changing application contexts keeps recorded calls: ' . $output);
+    $db = new PDO('sqlite:' . $dbFile);
+    foreach (['apps', 'entries', 'excluded', 'unavailable'] as $table) {
+        expect($db->query("SELECT count(*) FROM $table WHERE app = 'two'")->fetchColumn() === 0, 'Removing an application clears its data from ' . $table);
+    }
+    $db = null;
+
+    $handler = $root . '/Two/Handler.php';
+    $handlerSource = file_get_contents($handler);
+    unlink($handler);
+    [$status, $output] = $run([$options[0]]);
+    expect($status === 0, 'Removing a method unavailable to the remaining application must succeed: ' . $output);
+    $db = new PDO('sqlite:' . $dbFile);
+    expect($db->query('SELECT count(*) FROM unavailable')->fetchColumn() === 0, 'No unavailable IDs survive the removed method');
+    expect($db->query('PRAGMA foreign_key_check')->fetchAll() === [], 'Unavailable IDs respect method references');
+    $db = null;
+    file_put_contents($handler, $handlerSource);
+
     $originalDb = hash_file('sha256', $dbFile);
     file_put_contents($raw, $record(13));
     file_put_contents($evidence . '/broken.pcg', $record(1) . "broken\n");
     [$status, $output] = $run([...$options, '--trace=' . $raw, '--save-evidence=' . $suite]);
     expect($status !== 0 && str_contains($output, 'Invalid evidence'), 'A malformed saved snapshot fails the rebuild: ' . $output);
     expect(file_get_contents($suite) === $record(7) && hash_file('sha256', $dbFile) === $originalDb, 'Failed rebuild preserves the previous snapshot and database');
+
+    rename($evidence, $root . '/saved-evidence');
+    [$status, $output] = $run($options);
+    expect($status === 0 && str_contains($output, 'Writing static calls directly to SQLite') && $observations() === [], 'Returning to direct export clears evidence from the published calls: ' . $output);
 
     mkdir($root . '/existing');
     file_put_contents($root . '/existing/keep', 'preserve');

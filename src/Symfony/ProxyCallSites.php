@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace PhpCallGraph\Symfony;
 
+use PhpCallGraph\Analysis\ProjectIndex;
 use PhpCallGraph\Support\PhpName;
 use PhpParser\Error;
 use PhpParser\Node;
@@ -20,12 +21,77 @@ final class ProxyCallSites
      * @param array<string, list<array<int|string, string>>> $definitions
      * @return list<array{string, int, string, string, ?string}>|null
      */
-    public static function read(string $file, array $definitions, int &$ambiguous): ?array
+    public static function read(ProjectIndex $index, string $file, array $definitions, int &$ambiguous): ?array
     {
+        $stored = $index->proxyFacts[$file] ?? null;
+        $facts = is_string($stored) ? json_decode($stored, true) : $stored;
+
+        if ($facts === null && (!array_key_exists($file, $index->proxyFacts) || $stored !== null)) {
+            $facts = self::load($index, $file);
+        }
+
+        if ($facts === null) {
+            return null;
+        }
+        $index->proxyFacts[$file] = $facts;
+
+        $sites = [];
+        foreach ($facts as [$name, $parameters, $properties, $calls]) {
+            if (!isset($definitions[$name])) {
+                continue;
+            }
+
+            $bindings = [];
+            foreach ($parameters as $position => $parameter) {
+                $targets = [];
+                foreach ($definitions[$name] as $definition) {
+                    $targets[$definition[$position] ?? $definition['$' . $parameter] ?? ''] = true;
+                }
+
+                if (count($targets) > 1) {
+                    ++$ambiguous;
+                } elseif (!isset($targets['']) && $targets !== []) {
+                    $bindings[$parameter] = array_key_first($targets);
+                }
+            }
+
+            foreach ($calls as [$caller, $line, $identifier, $property, $message, $conflict]) {
+                [$parameter, $promoted] = $properties[$property];
+
+                if (!isset($bindings[$parameter]) || ($promoted && isset($bindings[$property]))) {
+                    continue;
+                }
+
+                if ($conflict) {
+                    ++$ambiguous;
+                    continue;
+                }
+
+                $sites[] = [$caller, $line, $identifier, $bindings[$parameter], $message];
+            }
+        }
+
+        return $sites;
+    }
+
+    /** @param list<array> $facts */
+    public static function compact(array $facts): string|array
+    {
+        $encoded = json_encode($facts);
+
+        return $encoded === false ? $facts : $encoded;
+    }
+
+    /** @return list<array>|null */
+    private static function load(ProjectIndex $index, string $file): ?array
+    {
+        $index->proxyFacts[$file] = null;
         $source = @file_get_contents($file);
+
         if ($source === false) {
             return null;
         }
+
         try {
             $parser = (new ParserFactory())->createForHostVersion();
             $traverser = new NodeTraverser(new NameResolver());
@@ -33,47 +99,67 @@ final class ProxyCallSites
         } catch (Error) {
             return null;
         }
+
         $finder = new NodeFinder();
-        $sites = [];
+        $facts = [];
         foreach ($finder->findInstanceOf($nodes, Stmt\Class_::class) as $class) {
             $name = ($class->namespacedName ?? null)?->toString() ?? '';
-            if (!isset($definitions[$name])) {
-                continue;
+
+            if ($name !== '' && ($record = self::inspect($class, $name, $finder)) !== null) {
+                $facts[] = $record;
             }
-            $bindings = self::properties($class, $definitions[$name], $finder, $ambiguous);
-            if ($bindings === []) {
-                continue;
+        }
+        $stored = self::compact($facts);
+
+        if (is_string($stored)) {
+            $index->fileCache?->putProxyFacts($file, sha1($source), $stored);
+        }
+
+        return $facts;
+    }
+
+    /** @return array{string, array<int, string>, array<string, array{string, bool}>, list<array{string, int, string, string, ?string, bool}>}|null */
+    public static function inspect(Stmt\Class_ $class, string $name, NodeFinder $finder): ?array
+    {
+        $constructor = $class->getMethod('__construct');
+
+        if ($constructor === null || $constructor->params === []) {
+            return null;
+        }
+
+        [$parameters, $properties] = self::constructorBindings($class, $constructor, $finder);
+        $sites = [];
+        foreach ($properties === [] ? [] : $class->getMethods() as $method) {
+            $countByLocation = [];
+            $namedCalls = $finder->find($method->stmts ?? [], static fn (Node $node): bool =>
+                $node instanceof Expr\MethodCall || $node instanceof Expr\NullsafeMethodCall || $node instanceof Expr\StaticCall);
+            foreach ($namedCalls as $call) {
+                if ($call->name instanceof Node\Identifier) {
+                    $key = $call->getStartLine() . ':' . strtolower($call->name->toString());
+                    $countByLocation[$key] = ($countByLocation[$key] ?? 0) + 1;
+                }
             }
-            foreach ($class->getMethods() as $method) {
-                $countByLocation = [];
-                $namedCalls = $finder->find($method->stmts ?? [], static fn (Node $node): bool =>
-                    $node instanceof Expr\MethodCall || $node instanceof Expr\NullsafeMethodCall || $node instanceof Expr\StaticCall);
-                foreach ($namedCalls as $call) {
-                    if ($call->name instanceof Node\Identifier) {
-                        $key = $call->getStartLine() . ':' . strtolower($call->name->toString());
-                        $countByLocation[$key] = ($countByLocation[$key] ?? 0) + 1;
-                    }
+            foreach ($namedCalls as $call) {
+                if (!$call instanceof Expr\MethodCall) {
+                    continue;
                 }
-                foreach ($namedCalls as $call) {
-                    if (!$call instanceof Expr\MethodCall) {
-                        continue;
-                    }
-                    $property = self::property($call->var);
-                    if ($property === null || !isset($bindings[$property]) || !$call->name instanceof Node\Identifier || $call->isFirstClassCallable()) {
-                        continue;
-                    }
-                    $identifier = $call->name->toString();
-                    $line = $call->getStartLine();
-                    if ($countByLocation[$line . ':' . strtolower($identifier)] !== 1) {
-                        ++$ambiguous;
-                        continue;
-                    }
-                    $sites[] = [PhpName::methodId($name, $method->name->toString()), $line, $identifier, $bindings[$property], self::dispatchedMessage($call)];
+
+                $property = self::property($call->var);
+
+                if ($property === null || !isset($properties[$property]) || !$call->name instanceof Node\Identifier || $call->isFirstClassCallable()) {
+                    continue;
                 }
+                $identifier = $call->name->toString();
+                $line = $call->getStartLine();
+                $conflict = $countByLocation[$line . ':' . strtolower($identifier)] !== 1;
+                $sites[] = [
+                    PhpName::methodId($name, $method->name->toString()), $line, $identifier, $property,
+                    $conflict ? null : self::dispatchedMessage($call), $conflict,
+                ];
             }
         }
 
-        return $sites;
+        return [$name, $parameters, $properties, $sites];
     }
 
     private static function dispatchedMessage(Expr\MethodCall $call): ?string
@@ -105,45 +191,41 @@ final class ProxyCallSites
             : null;
     }
 
-    /**
-     * @param list<array<int|string, string>> $definitions
-     * @return array<string, string>
-     */
-    private static function properties(Stmt\Class_ $class, array $definitions, NodeFinder $finder, int &$ambiguous): array
+    /** @return array{array<int, string>, array<string, array{string, bool}>} */
+    private static function constructorBindings(Stmt\Class_ $class, Stmt\ClassMethod $constructor, NodeFinder $finder): array
     {
-        $constructor = $class->getMethod('__construct');
-        if ($constructor === null) {
-            return [];
-        }
         $params = [];
-        $bindings = [];
-        $initialAssignments = [];
+        $promoted = [];
         foreach ($constructor->params as $position => $param) {
             if (!$param->var instanceof Expr\Variable || !is_string($param->var->name)) {
                 continue;
             }
-            $name = $param->var->name;
-            $prefixes = [];
-            foreach ($definitions as $definition) {
-                $prefixes[$definition[$position] ?? $definition['$' . $name] ?? ''] = true;
-            }
-            if (count($prefixes) > 1) {
-                ++$ambiguous;
-            } elseif (!isset($prefixes[''])) {
-                $params[$name] = array_key_first($prefixes);
-                if ($param->isPromoted()) {
-                    $bindings[$name] = $params[$name];
-                }
+            $params[$position] = $name = $param->var->name;
+
+            if ($param->isPromoted()) {
+                $promoted[$name] = true;
             }
         }
-        if ($params === []) {
-            return [];
-        }
+        $sources = array_fill_keys($params, true);
 
         // A reassigned constructor parameter cannot prove what was stored in a property.
         foreach ($finder->find($constructor->stmts ?? [], self::isAssignment(...)) as $assignment) {
             if ($assignment->var instanceof Expr\Variable && is_string($assignment->var->name)) {
-                unset($params[$assignment->var->name]);
+                unset($sources[$assignment->var->name]);
+            }
+        }
+        $writes = [];
+        foreach ($finder->find($class->stmts, self::isAssignment(...)) as $assignment) {
+            $property = self::property($assignment->var);
+
+            if ($property !== null) {
+                $writes[$property] = array_key_exists($property, $writes) ? null : $assignment;
+            }
+        }
+        $properties = [];
+        foreach ($promoted as $property => $_) {
+            if (!array_key_exists($property, $writes)) {
+                $properties[$property] = [$property, false];
             }
         }
         foreach ($constructor->stmts ?? [] as $stmt) {
@@ -152,22 +234,16 @@ final class ProxyCallSites
             }
             $assignment = $stmt->expr;
             $property = self::property($assignment->var);
-            $source = $assignment->expr;
-            if ($property !== null && $source instanceof Expr\Variable && is_string($source->name) && isset($params[$source->name])) {
-                if (!isset($bindings[$property])) {
-                    $bindings[$property] = $params[$source->name];
-                    $initialAssignments[$property] = $assignment;
-                }
-            }
-        }
-        foreach ($finder->find($class->stmts, self::isAssignment(...)) as $assignment) {
-            $property = self::property($assignment->var);
-            if ($property !== null && $assignment !== ($initialAssignments[$property] ?? null)) {
-                unset($bindings[$property]);
+            $value = $assignment->expr;
+
+            if ($property !== null && ($writes[$property] ?? null) === $assignment
+                && $value instanceof Expr\Variable && is_string($value->name) && isset($sources[$value->name])) {
+                // A wired promoted value followed by a write does not establish a stable binding.
+                $properties[$property] = [$value->name, isset($promoted[$property])];
             }
         }
 
-        return $bindings;
+        return [$params, $properties];
     }
 
     private static function isAssignment(Node $node): bool

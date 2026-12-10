@@ -1,0 +1,120 @@
+#!/bin/bash
+
+set -uo pipefail
+
+root=$1
+interval=$2
+branches=$3
+local_changes=$4
+path_count=$5
+shift 5
+paths=("${@:1:path_count}")
+shift "$path_count"
+worker=("$@")
+child=
+
+stop()
+{
+    trap '' INT TERM
+    if [[ -n $child ]]; then
+        kill -s TERM "$child" 2>/dev/null || true
+        wait "$child" 2>/dev/null || true
+    fi
+    printf '\nInterrupted by signal %s.\n' "$1"
+    exit "$((128 + $1))"
+}
+
+trap 'stop 2' INT
+trap 'stop 15' TERM
+
+git=(
+    git --no-optional-locks -c core.fsmonitor=false -c core.untrackedCache=false
+    -C "$root"
+)
+top=$("${git[@]}" rev-parse --show-toplevel 2>/dev/null) || top=
+
+metadata()
+{
+    local path
+    for path in "${paths[@]}"; do
+        printf '%s\0' "$path"
+        if [[ -f $path ]]; then
+            stat -L --printf='%d,%i,%s,%y,%z\0' -- "$path" || return "$?"
+        fi
+    done
+}
+
+worktree()
+{
+    local entry path
+    {
+        "${git[@]}" status --porcelain=v1 -z --no-renames --untracked-files=all --ignore-submodules=all -- . ':(exclude,glob)**/.pcg-phpstan/**' |
+            while IFS= read -r -d '' entry; do
+                path=$top/${entry:3}
+                case $path in
+                    *.php|*.xml|*.yaml|*.yml|*.neon|*.neon.dist|*/composer.json|*/composer.lock)
+                        printf '%s\0' "$entry" >&3
+                        if [[ -f $path ]]; then
+                            printf '%s\0' "$path"
+                        fi
+                        ;;
+                esac
+            done | sort -z | xargs -0 -r sha256sum -z --
+    } 3>&1
+}
+
+filesystem()
+{
+    local path
+    fdfind --no-ignore --case-sensitive --absolute-path --full-path --print0 --show-errors \
+        --exclude vendor/ --exclude node_modules/ --exclude '**/var/cache/' --exclude '**/var/log/' \
+        --type f --type l \
+        '([.](php|xml|ya?ml|neon([.]dist)?)|/composer[.](json|lock))$' "$root" |
+        while IFS= read -r -d '' path; do
+            if [[ -f $path ]]; then
+                printf '%s\0' "$path"
+            fi
+        done | sort -z | xargs -0 -r sha256sum -z --
+}
+
+fingerprint()
+{
+    local head=
+    if [[ -n $top ]]; then
+        head=$("${git[@]}" rev-parse --verify --quiet HEAD) || head=
+    fi
+    printf '%s\0' "$top"
+    if [[ -z $head ]]; then
+        filesystem || return "$?"
+    else
+        if [[ $branches == 1 ]]; then
+            printf '%s\0' "$head"
+        fi
+        if [[ $local_changes == 1 ]]; then
+            worktree || return "$?"
+        fi
+    fi
+    metadata
+}
+
+printf 'Watching project inputs. Press Ctrl-C to stop.\n'
+previous=
+while true; do
+    if current=$(fingerprint | sha256sum) && [[ $current != "$previous" ]]; then
+        previous=$current
+        PHP_CALL_GRAPH_WATCH_WORKER=1 "${worker[@]}" &
+        child=$!
+        wait "$child"
+        status=$?
+        child=
+        if [[ $status != 75 ]]; then
+            continue
+        fi
+        previous=
+    fi
+
+    sleep "$interval" &
+    child=$!
+    wait "$child"
+    child=
+done

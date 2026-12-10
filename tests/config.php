@@ -104,6 +104,23 @@ try {
     [$status, $output] = $run(['--project=' . $project, '--no-config', '--format=json', '--out=no-config.json', $from]);
     expect($status === 0 && is_file($root . '/no-config.json'), '--no-config restores CLI-only behavior: ' . $output);
 
+    file_put_contents($auto, "format: json\nwatch:\n  enabled: true\n  interval: 3\n  local_changes: true\n");
+    [$status, $output] = $run(['--project=' . $project, $from]);
+    expect($status === 2 && str_contains($output, '--watch requires --format=sqlite'), 'Watch must reject non-SQLite output.');
+    [$status, $output] = $run(['--project=' . $project, '--no-watch', '--out=no-watch.json', $from]);
+    expect($status === 0 && is_file($root . '/no-watch.json'), '--no-watch must override YAML: ' . $output);
+    file_put_contents($auto, "watch:\n  interval: 0\n");
+    [$status, $output] = $run(['--project=' . $project, $from]);
+    expect($status === 2 && str_contains($output, 'watch.interval'), 'Watch interval must be a positive integer.');
+
+    file_put_contents($auto, "format: json\nworkers: 17\n");
+    [$status, $output] = $run(['--project=' . $project, $from]);
+    expect($status === 2 && str_contains($output, 'integer from 1 to 16'), 'YAML workers must stay within the supported range.');
+    [$status, $output] = $run(['--project=' . $project, '--workers=1', $from]);
+    expect($status === 0, 'CLI workers must override YAML: ' . $output);
+    [$status, $output] = $run(['--project=' . $project, '--workers=0', $from]);
+    expect($status === 2 && str_contains($output, 'integer from 1 to 16'), 'CLI workers must stay within the supported range.');
+
     $script = <<<'PHP'
         <?php
         if ($argv[1] !== 'with spaces') {

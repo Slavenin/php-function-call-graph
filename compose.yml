@@ -32,8 +32,9 @@ services:
       dockerfile_inline: |
         FROM php:8.2-cli
         RUN apt-get update \
-          && apt-get install -y --no-install-recommends git unzip \
+          && apt-get install -y --no-install-recommends fd-find git unzip \
           && rm -rf /var/lib/apt/lists/*
+        RUN docker-php-ext-install pcntl
         ENV XDEBUG_MODE=off
         RUN curl -fsSL --retry 3 --max-time 60 https://xdebug.org/files/xdebug-3.5.3.tgz -o /tmp/xdebug.tgz \
           && echo "f073de91bea046106abf4d6071c963ea71e58571df6ce58948ceca89d121cb2d  /tmp/xdebug.tgz" | sha256sum -c - \

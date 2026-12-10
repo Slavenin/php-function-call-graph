@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace PhpCallGraph\Symfony;
 
+use PhpCallGraph\Analysis\ProjectFiles;
 use Symfony\Component\Finder\Finder;
 
 final class ContainerMapLoader
@@ -11,15 +12,52 @@ final class ContainerMapLoader
     /**
      * @param null|callable(string, array<string, mixed>): void $progress
      * @param list<string> $vendorExcludedPaths
+     * @param ?list<string> $configFiles
      * @return array<string, string>
      */
-    public function load(string $projectRoot, ?callable $progress = null, bool $includeTests = false, array $vendorExcludedPaths = []): array
-    {
+    public function load(
+        string $projectRoot,
+        ?callable $progress = null,
+        bool $includeTests = false,
+        array $vendorExcludedPaths = [],
+        ?ProjectFiles $projectFiles = null,
+        ?array $configFiles = null,
+    ): array {
+        $projectRoot = rtrim(realpath($projectRoot) ?: $projectRoot, '/');
         $map = [];
         $progress?->__invoke('message', ['message' => 'Scanning Symfony service metadata']);
 
+        $configFiles ??= $this->configFiles(
+            $projectRoot,
+            $projectFiles ?? ProjectFiles::discover($projectRoot, $includeTests, $vendorExcludedPaths),
+            $vendorExcludedPaths,
+        );
+        $progress?->__invoke('start', ['phase' => 'Symfony service configs', 'total' => count($configFiles)]);
+        foreach ($configFiles as $path) {
+            $services = str_ends_with($path, '.xml') ? $this->loadXml($path) : $this->loadYaml($path);
+            foreach ($services as $id => $class) {
+                $this->record($map, (string) $id, $class);
+            }
+            $progress?->__invoke('advance', ['file' => $path]);
+        }
+        $progress?->__invoke('finish', ['phase' => 'Symfony service configs']);
+
+        $unambiguous = array_filter($map, 'is_string');
+        $progress?->__invoke('message', [
+            'message' => sprintf('Discovered %d Symfony service mappings (%d ambiguous)', count($unambiguous), count($map) - count($unambiguous)),
+        ]);
+
+        return $unambiguous;
+    }
+
+    /**
+     * @param list<string> $vendorExcludedPaths
+     * @return list<string>
+     */
+    public function configFiles(string $projectRoot, ProjectFiles $projectFiles, array $vendorExcludedPaths): array
+    {
         $configFiles = [];
-        foreach ($this->serviceConfigDirectories($projectRoot, $includeTests, $vendorExcludedPaths) as $directory) {
+        foreach ($projectFiles->serviceConfigDirectories as $directory) {
             $finder = Finder::create()
                 ->files()
                 ->name('*.xml')
@@ -40,22 +78,9 @@ final class ContainerMapLoader
             }
         }
 
-        $progress?->__invoke('start', ['phase' => 'Symfony service configs', 'total' => count($configFiles)]);
-        foreach (array_keys($configFiles) as $path) {
-            $services = str_ends_with($path, '.xml') ? $this->loadXml($path) : $this->loadYaml($path);
-            foreach ($services as $id => $class) {
-                $this->record($map, (string) $id, $class);
-            }
-            $progress?->__invoke('advance', ['file' => $path]);
-        }
-        $progress?->__invoke('finish', ['phase' => 'Symfony service configs']);
+        ksort($configFiles);
 
-        $unambiguous = array_filter($map, 'is_string');
-        $progress?->__invoke('message', [
-            'message' => sprintf('Discovered %d Symfony service mappings (%d ambiguous)', count($unambiguous), count($map) - count($unambiguous)),
-        ]);
-
-        return $unambiguous;
+        return array_keys($configFiles);
     }
 
     /** @param array<string, string|null> $map */
@@ -66,55 +91,6 @@ final class ContainerMapLoader
         } elseif ($map[$id] !== null && ($class === null || strcasecmp($map[$id], $class) !== 0)) {
             $map[$id] = null;
         }
-    }
-
-    /**
-     * @param list<string> $vendorExcludedPaths
-     * @return list<string>
-     */
-    private function serviceConfigDirectories(string $projectRoot, bool $includeTests, array $vendorExcludedPaths): array
-    {
-        $directories = [];
-        $finder = Finder::create()
-            ->directories()
-            ->ignoreDotFiles(true)
-            ->ignoreVCS(true)
-            ->exclude(['vendor', 'node_modules', ...$vendorExcludedPaths])
-            ->notPath('#(^|/)var/cache(/|$)#')
-            ->notPath('#(^|/)var/log(/|$)#')
-            ->path('#(^|/)Resources(/config)?$#')
-            ->in($projectRoot);
-
-        if (!$includeTests) {
-            $finder
-                ->notPath('#(^|/)(tests?|Tests?)(/|$)#')
-                ->notPath('#(^|/)src/Resources/config/(test|tests|dev|phpunit)(/|$)#')
-                ->notPath('#(^|/)(config|app/config)/(packages/)?(test|tests|dev)(/|$)#');
-        }
-
-        foreach ($finder as $directory) {
-            $directories[] = $directory->getPathname();
-        }
-
-        foreach ([
-            $projectRoot . '/app/config',
-            $projectRoot . '/config',
-        ] as $directory) {
-            $relative = substr($directory, strlen($projectRoot) + 1);
-            $isVendor = false;
-            foreach ($vendorExcludedPaths as $path) {
-                if (str_starts_with($relative . '/', $path . '/')) {
-                    $isVendor = true;
-                    break;
-                }
-            }
-
-            if (!$isVendor && is_dir($directory)) {
-                $directories[] = $directory;
-            }
-        }
-
-        return array_values(array_unique($directories));
     }
 
     /** @return list<string> */

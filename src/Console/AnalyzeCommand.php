@@ -5,8 +5,10 @@ declare(strict_types=1);
 namespace PhpCallGraph\Console;
 
 use PhpCallGraph\Analysis\ComposerVendors;
+use PhpCallGraph\Analysis\ProjectFiles;
 use PhpCallGraph\Analysis\ProjectIndex;
 use PhpCallGraph\Analysis\ProjectIndexer;
+use PhpCallGraph\Cache\MetadataCache;
 use PhpCallGraph\Graph\CallGraph;
 use PhpCallGraph\Graph\CallGraphBuilder;
 use PhpCallGraph\Graph\GraphSlice;
@@ -53,8 +55,9 @@ final class AnalyzeCommand extends Command
             ->addOption('show-infra', null, InputOption::VALUE_NEGATABLE, 'Expand infrastructure nodes in project code')
             ->addOption('diagnose', null, InputOption::VALUE_NEGATABLE, 'Print index and target diagnostics')
             ->addOption('include-tests', null, InputOption::VALUE_NEGATABLE, 'Include PHP files and service configs under test directories')
-            ->addOption('cache', null, InputOption::VALUE_NEGATABLE, 'Use the per-file analysis cache (enabled by default)')
-            ->addOption('cache-dir', null, InputOption::VALUE_REQUIRED, 'Directory for the persistent per-file analysis cache (defaults to $PHP_CALL_GRAPH_CACHE_DIR or the system temp dir)')
+            ->addOption('workers', null, InputOption::VALUE_REQUIRED, 'Number of PHPStan analysis processes (1-16, default: 1)')
+            ->addOption('cache', null, InputOption::VALUE_NEGATABLE, 'Use persistent analysis caches (enabled by default)')
+            ->addOption('cache-dir', null, InputOption::VALUE_REQUIRED, 'Directory for the persistent analysis caches (defaults to $PHP_CALL_GRAPH_CACHE_DIR or the system temp dir)')
             ->addOption('run', null, InputOption::VALUE_NEGATABLE, 'Run tests with Xdebug and import traces (default command: php vendor/bin/phpunit)')
             ->addOption('trace', null, InputOption::VALUE_REQUIRED | InputOption::VALUE_IS_ARRAY, 'Import an Xdebug computerized trace (.xt or .xt.gz) or evidence snapshot (.pcg)')
             ->addOption('trace-root', null, InputOption::VALUE_REQUIRED, 'Project root as recorded in traces from a different filesystem')
@@ -62,21 +65,42 @@ final class AnalyzeCommand extends Command
             ->addOption('app-container', null, InputOption::VALUE_REQUIRED | InputOption::VALUE_IS_ARRAY, 'Add an application to the SQLite index as NAME=FILE')
             ->addOption('async-map', null, InputOption::VALUE_REQUIRED, 'JSON file with configured async transitions')
             ->addOption('save-evidence', null, InputOption::VALUE_REQUIRED, 'Save aggregated call observations for reuse with --trace')
+            ->addOption('watch', null, InputOption::VALUE_NEGATABLE, 'Keep a SQLite index updated as project inputs change')
             ->addOption('progress', null, InputOption::VALUE_NEGATABLE, 'Show progress bars (enabled by default)');
     }
 
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
         $this->registerSignalHandlers($output);
+        $cycleCollectionEnabled = gc_enabled();
 
+        try {
+            return $this->build($input, $output);
+        } catch (WatchStopped $error) {
+            return 128 + $error->getCode();
+        } finally {
+            if ($cycleCollectionEnabled) {
+                gc_enable();
+            } else {
+                gc_disable();
+            }
+        }
+    }
+
+    private function build(InputInterface $input, OutputInterface $output): int
+    {
+        $worker = getenv('PHP_CALL_GRAPH_WATCH_WORKER') === '1';
+        $configPaths = ProjectConfig::watchPaths($input);
+        $configFingerprint = $worker ? IndexWatcher::configFingerprint($configPaths) : '';
         $vendorOverride = $input->getOption('vendor-depth') !== null || $input->getOption('vendor-dir') !== null;
         $vendorEnabled = $input->getOption('include-vendor');
         $traceRootOverride = $input->getOption('trace-root');
 
         try {
             $config = ProjectConfig::apply($input);
+            $watch = $worker || ($input->getOption('watch') ?? $config->watch['enabled']);
 
-            if ($config->tests !== []) {
+            if (!$watch && $config->tests !== []) {
                 SuiteRunner::validate($config->tests);
             }
         } catch (\RuntimeException|\InvalidArgumentException $error) {
@@ -94,6 +118,13 @@ final class AnalyzeCommand extends Command
 
         $format = strtolower($input->getOption('format') ?? '3d');
         $sqlite = $format === 'sqlite';
+
+        if ($watch && (!$sqlite || $input->getOption('run') === true || $input->hasParameterOption('--save-evidence', true))) {
+            $output->writeln('<error>--watch requires --format=sqlite and cannot be combined with --run or --save-evidence.</error>');
+
+            return Command::INVALID;
+        }
+
         $configuredTarget = $input->getArgument('method');
         if ($sqlite && $input instanceof ArgvInput) {
             $tokens = method_exists($input, 'getRawTokens') ? $input->getRawTokens() : array_slice($_SERVER['argv'] ?? [], 1);
@@ -158,7 +189,7 @@ final class AnalyzeCommand extends Command
             }
         }
 
-        $tests = $config->tests;
+        $tests = $watch ? [] : $config->tests;
         $configuredRun = $input->getOption('run') === null && ($tests['enabled'] ?? false);
         if ($configuredRun && !$config->explicit) {
             $output->writeln('<error>Tests are enabled in the project config. Use --run or select a trusted file with --config. Use --no-run to only build the graph.</error>');
@@ -214,7 +245,7 @@ final class AnalyzeCommand extends Command
             $traceRoot = $traceRootOverride ?? $tests['trace_root'] ?? $traceRoot;
         }
         $asyncMap = $input->getOption('async-map');
-        $saveEvidence = $input->getOption('save-evidence');
+        $saveEvidence = $watch ? null : $input->getOption('save-evidence');
         if ($input->getOption('run') === false && $traces === [] && !$input->hasParameterOption('--save-evidence', true)) {
             $saveEvidence = null;
         }
@@ -234,9 +265,11 @@ final class AnalyzeCommand extends Command
         }
 
         $appFiles = [];
+        $appInputPaths = [];
         foreach ($appOptions as $option) {
             [$name, $file] = array_pad(explode('=', $option, 2), 2, '');
-            $path = is_file($file) ? realpath($file) : realpath($projectRoot . '/' . $file);
+            $candidate = is_file($file) ? $file : $projectRoot . '/' . $file;
+            $path = realpath($candidate);
 
             if (preg_match('/^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$/D', $name) !== 1 || isset($appFiles[$name])
                 || $path === false || !is_file($path) || !is_readable($path)) {
@@ -246,6 +279,7 @@ final class AnalyzeCommand extends Command
             }
 
             $appFiles[$name] = $path;
+            $appInputPaths[] = $candidate;
         }
 
         if ($out === '' || $saveEvidence === '') {
@@ -253,7 +287,7 @@ final class AnalyzeCommand extends Command
 
             return Command::INVALID;
         }
-        $evidenceDirectory = $sqlite ? $out . '.evidence' : null;
+        $evidenceDirectory = $sqlite && !$watch ? $out . '.evidence' : null;
         if ($evidenceDirectory !== null && $run && !$suiteRun) {
             $saveEvidence ??= $evidenceDirectory . '/run.pcg';
         }
@@ -306,41 +340,105 @@ final class AnalyzeCommand extends Command
         $showInfrastructure = (bool) $input->getOption('show-infra');
         $diagnose = (bool) $input->getOption('diagnose');
         $includeTests = (bool) $input->getOption('include-tests');
+        $workers = filter_var($input->getOption('workers') ?? 1, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 16]]);
+
+        if ($workers === false) {
+            $output->writeln('<error>--workers requires an integer from 1 to 16.</error>');
+
+            return Command::INVALID;
+        }
+
         $useCache = $input->getOption('cache') ?? true;
         $cacheDirOption = $input->getOption('cache-dir');
         $cacheDir = is_string($cacheDirOption) && $cacheDirOption !== '' ? $cacheDirOption : null;
         $progress = $this->progressReporter($output, $input->getOption('progress') ?? true);
-
-        $output->writeln(sprintf('<info>Indexing %s</info>', $projectRoot));
-
-        $container = $containerFile === null ? null : new CompiledContainer($containerFile);
-        if ($container !== null) {
-            $progress('message', ['message' => sprintf('Using compiled Symfony container %s', $containerFile)]);
-        }
         // The target may itself be a vendor node. The total depth counts edges.
         $indexVendorDepth = $sqlite ? $vendorDepth : min($vendorDepth - 1, $depth) + 1;
+        $deferCycleCollection = $sqlite && !$run && $indexVendorDepth <= 1;
+        $watcher = null;
+        $writer = null;
         try {
+            if ($watch) {
+                $xml = $containerFile === null ? $appFiles : [$containerFile];
+                $inputs = [...$inputPaths, ...$appInputPaths, ...$configPaths];
+                foreach ($xml as $file) {
+                    $inputs[] = dirname($file) . '/url_generating_routes.php';
+                }
+
+                if (self::matchesAnyPath($out, $inputs)) {
+                    throw new \RuntimeException('--out must use a path distinct from all watch inputs.');
+                }
+
+                if (!$worker) {
+                    IndexWatcher::launch($projectRoot, $config->watch, array_values(array_unique($inputs)));
+                }
+            }
+
+            if ($sqlite) {
+                self::prepareOutputDirectory($out);
+                $writer = SqliteWriter::acquire($out);
+            }
+
+            $metadata = new MetadataCache($useCache, $cacheDir);
+
+            if ($worker) {
+                $watcher = new IndexWatcher(
+                    new WatchInputs($projectRoot, $includeTests, $vendorDir, $inputs, $out),
+                    $configPaths,
+                    $configFingerprint,
+                    $metadata,
+                    $useCache,
+                );
+                $report = $progress;
+                $progress = static function (string $event, array $context = []) use ($watcher, $report): void {
+                    $watcher->checkpoint();
+                    $report($event, $context);
+                };
+            }
+
+            $output->writeln(sprintf('<info>Indexing %s</info>', $projectRoot));
+            $container = $containerFile === null ? null : new CompiledContainer($containerFile, $metadata);
+
+            if ($container !== null) {
+                $progress('message', ['message' => sprintf('Using compiled Symfony container %s', $containerFile)]);
+            }
+
             $apps = [];
             foreach ($appFiles as $app => $file) {
-                $apps[$app] = [$file, new CompiledContainer($file)];
+                $apps[$app] = [$file, new CompiledContainer($file, $metadata)];
             }
 
             if ($sqlite && $container !== null) {
                 $apps[basename($containerFile, '.xml')] = [realpath($containerFile), $container];
             }
 
-            $vendors = new ComposerVendors($projectRoot, $includeTests, $vendorDir);
+            $vendors = $watcher?->snapshot['vendors'] ?? new ComposerVendors($projectRoot, $includeTests, $vendorDir, $metadata);
+            $excluded = $vendors->excludedPaths();
+            $projectFiles = $watcher?->snapshot['files'];
+
+            if ($projectFiles === null) {
+                $progress('message', ['message' => 'Discovering project files with fdfind']);
+                $projectFiles = ProjectFiles::discover($projectRoot, $includeTests, $excluded);
+            }
+
             $containerMap = $container?->services() ?? $containerLoader->load(
-                $projectRoot, $progress, $includeTests, vendorExcludedPaths: $vendors->excludedPaths(),
+                $projectRoot, $progress, $includeTests, vendorExcludedPaths: $excluded, projectFiles: $projectFiles,
+                configFiles: $watcher?->snapshot['configFiles'],
             );
-            $index = (new ProjectIndexer())->index(
+            $indexer = new ProjectIndexer(guardedBuild: $worker, workers: $workers);
+            $index = $indexer->index(
                 $projectRoot, $includeVendor, $containerMap, $progress, $includeTests, $useCache, $cacheDir,
                 vendorDepth: $indexVendorDepth, vendorDir: $vendorDir, target: $target === '' ? null : $target, vendors: $vendors,
+                projectFiles: $projectFiles,
+                phpHashes: $watcher?->snapshot['phpHashes'],
+                // This worker publishes once. Keep the cycle collector active during PHPStan.
+                afterAnalysis: $deferCycleCollection ? gc_disable(...) : null,
             );
         } catch (\RuntimeException $error) {
             $output->writeln('<error>' . OutputFormatter::escape($error->getMessage()) . '</error>');
 
-            return Command::FAILURE;
+            return $worker && $error->getCode() === IndexWatcher::TEMPORARY_FAILURE
+                ? IndexWatcher::TEMPORARY_FAILURE : Command::FAILURE;
         }
         if ($run && $target !== '' && !isset($index->methods[$target])) {
             foreach ($index->methods as $id => $method) {
@@ -356,7 +454,7 @@ final class AnalyzeCommand extends Command
             }
         }
         if ($suiteRun) {
-            $publish = function () use ($evidenceDirectory, $out, $explicitTraces, $asyncMap, $traceRoot, $index, $projectRoot, $vendors, $apps, $output, $progress, $diagnose): void {
+            $publish = function () use ($writer, $evidenceDirectory, $out, $explicitTraces, $asyncMap, $traceRoot, $index, $projectRoot, $vendors, $apps, $output, $progress, $diagnose): void {
                 $stored = self::storedEvidence($evidenceDirectory, null);
                 if (self::matchesAnyPath($out, $stored)) {
                     throw new \RuntimeException('--out must use a path distinct from all inputs.');
@@ -365,7 +463,7 @@ final class AnalyzeCommand extends Command
                 $progress('message', ['message' => 'Building adjacency lists']);
                 $graph = (new CallGraphBuilder())->build($index, $fresh, $asyncMap, $traceRoot, $projectRoot, storedEvidence: $stored);
                 $progress('message', ['message' => 'Writing SQLite graph and application metadata']);
-                self::writeSqlite($out, $graph, $index, $vendors, $projectRoot, $apps, $output, $diagnose);
+                self::writeSqlite($writer, $out, $graph, $index, $vendors, $projectRoot, $apps, $output, $diagnose);
             };
 
             try {
@@ -405,11 +503,19 @@ final class AnalyzeCommand extends Command
                 return Command::FAILURE;
             }
 
-            $progress('message', ['message' => 'Building adjacency lists']);
-            $graph = (new CallGraphBuilder())->build(
-                $index, $traces, $asyncMap, $traceRoot, $projectRoot, $saveEvidence, $sqlite ? [] : ($container?->asyncEdges($index) ?? []),
-                $storedEvidence,
-            );
+            $directSqlite = $sqlite && !$run && $traces === [] && $storedEvidence === []
+                && $asyncMap === null && $saveEvidence === null && $indexVendorDepth <= 1;
+            $graph = null;
+
+            if ($directSqlite) {
+                $progress('message', ['message' => 'Writing static calls directly to SQLite']);
+            } else {
+                $progress('message', ['message' => 'Building adjacency lists']);
+                $graph = (new CallGraphBuilder())->build(
+                    $index, $traces, $asyncMap, $traceRoot, $projectRoot, $saveEvidence, $sqlite ? [] : ($container?->asyncEdges($index) ?? []),
+                    $storedEvidence,
+                );
+            }
         } finally {
             $traceRun?->close();
         }
@@ -418,12 +524,6 @@ final class AnalyzeCommand extends Command
                 $output->writeln($message, OutputInterface::OUTPUT_RAW);
             }
             $this->writeDiagnostics($output, $target, $index, $graph);
-        }
-        $directory = dirname($out);
-        if (!is_dir($directory) && !@mkdir($directory, 0777, true) && !is_dir($directory)) {
-            $output->writeln('<error>Cannot create the output directory.</error>');
-
-            return Command::FAILURE;
         }
         if (self::matchesAnyPath($out, $saveEvidence === null ? $inputPaths : [$saveEvidence, ...$inputPaths])) {
             $output->writeln('<error>--out must use a path distinct from the evidence file and all inputs.</error>');
@@ -434,11 +534,17 @@ final class AnalyzeCommand extends Command
         if ($sqlite) {
             $progress('message', ['message' => 'Writing SQLite graph and application metadata']);
             try {
-                self::writeSqlite($out, $graph, $index, $vendors, $projectRoot, $apps, $output, $diagnose);
+                $beforePublish = $watcher === null ? null : static function () use ($watcher, $indexer): void {
+                    $watcher->beforePublish();
+                    $indexer->commitState();
+                    $watcher->checkpoint();
+                };
+                self::writeSqlite($writer, $out, $graph, $index, $vendors, $projectRoot, $apps, $output, $diagnose, $beforePublish);
             } catch (\RuntimeException $error) {
                 $output->writeln('<error>' . OutputFormatter::escape($error->getMessage()) . '</error>');
 
-                return Command::FAILURE;
+                return $worker && $error->getCode() === IndexWatcher::TEMPORARY_FAILURE
+                    ? IndexWatcher::TEMPORARY_FAILURE : Command::FAILURE;
             }
 
             return Command::SUCCESS;
@@ -448,6 +554,15 @@ final class AnalyzeCommand extends Command
         $slice = GraphSlice::around($graph, $target, $depth, $showInfrastructure, $vendorDepth);
         $progress('message', ['message' => sprintf('Rendering %s output', $format)]);
         $rendered = $renderer->render($slice);
+
+        try {
+            self::prepareOutputDirectory($out);
+        } catch (\RuntimeException $error) {
+            $output->writeln('<error>' . OutputFormatter::escape($error->getMessage()) . '</error>');
+
+            return Command::FAILURE;
+        }
+
         if (@file_put_contents($out, $rendered) !== strlen($rendered)) {
             $output->writeln('<error>Cannot write the complete graph to the output file.</error>');
 
@@ -460,16 +575,18 @@ final class AnalyzeCommand extends Command
     }
 
     private static function writeSqlite(
+        SqliteWriter $writer,
         string $out,
-        CallGraph $graph,
+        ?CallGraph $graph,
         ProjectIndex $index,
         ComposerVendors $vendors,
         string $projectRoot,
         array $apps,
         OutputInterface $output,
         bool $diagnose,
+        ?callable $beforePublish = null,
     ): void {
-        (new SqliteWriter())->write($out, $graph, $index, $vendors, $projectRoot, $apps);
+        $edges = $writer->write($out, $graph, $index, $vendors, $projectRoot, $apps, $beforePublish);
         if ($diagnose) {
             foreach ($apps as $app => [, $appContainer]) {
                 foreach ($appContainer->diagnostics() as $message) {
@@ -479,7 +596,16 @@ final class AnalyzeCommand extends Command
         }
 
         $output->writeln(sprintf('<info>Written %s</info>', $out));
-        $output->writeln(sprintf('Nodes: %d, edges: %d before application overlays', count($graph->nodes), array_sum(array_map('count', $graph->out))));
+        $output->writeln(sprintf('Nodes: %d, edges: %d before application overlays', count($graph?->nodes ?? $index->methods), $edges));
+    }
+
+    private static function prepareOutputDirectory(string $file): void
+    {
+        $directory = dirname($file);
+
+        if (!is_dir($directory) && !@mkdir($directory, 0777, true) && !is_dir($directory)) {
+            throw new \RuntimeException('Cannot create the output directory.');
+        }
     }
 
     /** @return list<string> */
@@ -597,9 +723,10 @@ final class AnalyzeCommand extends Command
                 }
 
                 if ($event === 'advance') {
-                    ++$current;
+                    $before = $current;
+                    $current += (int) ($context['count'] ?? 1);
                     $now = microtime(true);
-                    if ($current === $total || $current % 100 === 0 || ($now - $lastPlainAt) >= 5.0) {
+                    if ($current === $total || intdiv($current, 100) > intdiv($before, 100) || ($now - $lastPlainAt) >= 5.0) {
                         $elapsed = $startedAt === null ? 0.0 : $now - $startedAt;
                         $output->writeln(sprintf('%s: %d/%d, %.1fs, %.1f MiB', $phase ?? 'Working', $current, $total, $elapsed, memory_get_usage(true) / 1048576));
                         $lastPlainAt = $now;
@@ -656,7 +783,7 @@ final class AnalyzeCommand extends Command
             }
 
             if ($event === 'advance' && $bar instanceof ProgressBar) {
-                $bar->advance();
+                $bar->advance((int) ($context['count'] ?? 1));
 
                 return;
             }

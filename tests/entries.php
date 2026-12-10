@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use PhpCallGraph\Analysis\ProjectIndexer;
+use PhpCallGraph\Cache\MetadataCache;
 use PhpCallGraph\Symfony\CompiledContainer;
 
 require dirname(__DIR__) . '/vendor/autoload.php';
@@ -18,6 +19,7 @@ $project = sys_get_temp_dir() . '/call-graph-entries-' . bin2hex(random_bytes(6)
 mkdir($project, 0700);
 $source = $project . '/fixture.php';
 $xml = $project . '/Container.xml';
+$otherXml = $project . '/OtherContainer.xml';
 $routes = $project . '/url_generating_routes.php';
 
 try {
@@ -124,7 +126,7 @@ PHP);
       </argument>
     </service>
     <service id="messenger.transport.jobs" class="Symfony\Component\Messenger\Transport\TransportInterface">
-      <argument>amqp://local</argument>
+      <argument>amqp://fixture-user:fixture-password@local</argument>
       <argument type="collection">
         <argument key="queues" type="collection">
           <argument key="physical.jobs" type="collection"/>
@@ -178,7 +180,11 @@ XML);
 throw new RuntimeException('Route cache must not be executed');
 return ['test.request' => [[], ['_controller' => 'controller.alias::action']]];
 PHP);
-    $container = new CompiledContainer($xml);
+    $metadata = new MetadataCache(true, $project . '/.cache');
+    $container = new CompiledContainer($xml, $metadata);
+    $cacheFiles = glob($project . '/.cache/*/*.json');
+    same(1, count($cacheFiles));
+    same(false, str_contains(file_get_contents($cacheFiles[0]), 'fixture-password'));
     $entries = [];
     foreach ($container->entries($index) as $entry) {
         $entries[$entry['kind'] . '/' . $entry['label'] . '/' . $entry['method']] = true;
@@ -203,12 +209,40 @@ PHP);
     $bindings = iterator_to_array($container->bindings($index));
     same(['EntryFixture\Bound::run'], array_column($bindings, 'caller'));
     same(['EntryFixture\Preferred::handle'], array_column($bindings, 'target'));
+
+    $warm = new CompiledContainer($xml, $metadata);
+    same($container->services(), $warm->services());
+    same(iterator_to_array($container->entries($index)), iterator_to_array($warm->entries($index)));
+    same($bindings, iterator_to_array($warm->bindings($index)));
+    $warmEdges = iterator_to_array($warm->asyncEdges($index));
+    same(array_map('get_object_vars', $edges), array_map('get_object_vars', $warmEdges));
+    same($container->diagnostics(), $warm->diagnostics());
+
+    $other = str_replace(['physical.jobs', 'key="$handler" id="preferred"'], ['other.jobs', 'key="$handler" id="alternative"'], file_get_contents($xml));
+    file_put_contents($otherXml, $other);
+    $second = new CompiledContainer($otherXml, $metadata);
+    same(['other.jobs', 'other.jobs'], array_column(iterator_to_array($second->asyncEdges($index)), 'queue'));
+    same(['EntryFixture\Alternative::handle'], array_column(iterator_to_array($second->bindings($index)), 'target'));
+    same(['physical.jobs', 'physical.jobs'], array_column(iterator_to_array((new CompiledContainer($xml, $metadata))->asyncEdges($index)), 'queue'));
+
+    file_put_contents($xml, $other);
+    $changed = new CompiledContainer($xml, $metadata);
+    same(['other.jobs', 'other.jobs'], array_column(iterator_to_array($changed->asyncEdges($index)), 'queue'));
+    same(['EntryFixture\Alternative::handle'], array_column(iterator_to_array($changed->bindings($index)), 'target'));
+
+    $controllerLabels = static fn (CompiledContainer $app): array => array_column(array_filter(
+        iterator_to_array($app->entries($index)),
+        static fn (array $entry): bool => $entry['kind'] === 'controller',
+    ), 'label');
+    file_put_contents($routes, str_replace('test.request', 'test.changed', file_get_contents($routes)));
+    same(['test.changed'], $controllerLabels(new CompiledContainer($xml, $metadata)));
+    unlink($routes);
+    same([], $controllerLabels(new CompiledContainer($xml, $metadata)));
     echo "Entry checks passed\n";
 } finally {
-    foreach ([$source, $xml, $routes] as $file) {
-        if (is_file($file)) {
-            unlink($file);
-        }
+    $entries = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($project, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);
+    foreach ($entries as $entry) {
+        $entry->isDir() ? rmdir($entry->getPathname()) : unlink($entry->getPathname());
     }
     rmdir($project);
 }

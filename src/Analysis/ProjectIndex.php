@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace PhpCallGraph\Analysis;
 
+use PhpCallGraph\Cache\IndexCache;
+
 final class ProjectIndex
 {
     /** @var array<string, ClassInfo> */
@@ -15,11 +17,14 @@ final class ProjectIndex
     /** @var array<string, string> */
     public array $services = [];
 
+    /** @var array<string, string|list<array>|null> */
+    public array $proxyFacts = [];
+
     /** @var array<string, array<string, true>>|null */
     private ?array $implementors = null;
 
     /** @param array<string, string> $services */
-    public function __construct(array $services = [])
+    public function __construct(array $services = [], public readonly ?IndexCache $fileCache = null)
     {
         $this->services = $services;
     }

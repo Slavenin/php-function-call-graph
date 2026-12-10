@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace PhpCallGraph\Analysis;
 
 use Composer\Autoload\ClassLoader;
+use PhpCallGraph\Cache\MetadataCache;
 use PhpParser\Error;
 use PhpParser\Node\Expr;
 use PhpParser\Node\Name;
@@ -28,10 +29,16 @@ final class ComposerVendors
     private array $classFiles = [];
     /** @var array<string, string|false> */
     private array $hashes = [];
+    /** @var list<string> */
+    private array $projectInputs = [];
     private ?Parser $parser = null;
 
-    public function __construct(private string $projectRoot, bool $includeTests, private ?string $override = null)
-    {
+    public function __construct(
+        private string $projectRoot,
+        bool $includeTests,
+        private ?string $override = null,
+        private readonly ?MetadataCache $metadata = null,
+    ) {
         $this->projectRoot = rtrim($projectRoot, '/');
 
         if ($override !== null) {
@@ -91,6 +98,25 @@ final class ComposerVendors
         return array_values(array_unique($this->installations));
     }
 
+    /** @return list<string> */
+    public function analysisInputs(): array
+    {
+        $paths = $this->projectInputs;
+        $directories = $this->override === null
+            ? $this->installations
+            : [$this->override, ...$this->installations];
+        foreach (array_unique($directories) as $directory) {
+            foreach ([
+                'autoload_classmap.php', 'autoload_psr4.php', 'autoload_namespaces.php',
+                'autoload_files.php', 'autoload_real.php', 'autoload_static.php', 'installed.php', 'installed.json',
+            ] as $file) {
+                $paths[] = $directory . '/composer/' . $file;
+            }
+        }
+
+        return $paths;
+    }
+
     public function classFile(string $class, string $vendor): ?string
     {
         $path = $this->autoloadFile($class, $vendor);
@@ -129,6 +155,12 @@ final class ComposerVendors
     {
         $manifest = $root . '/composer.json';
         $json = is_file($manifest) ? json_decode((string) @file_get_contents($manifest), true) : [];
+        $lock = $root . '/composer.lock';
+
+        if ($root === $this->projectRoot || is_file($manifest) || is_file($lock)) {
+            $this->projectInputs[] = $manifest;
+            $this->projectInputs[] = $lock;
+        }
         $configured = $json['config']['vendor-dir'] ?? 'vendor';
 
         if (is_string($configured) && $configured !== '' && !str_contains($configured, "\0")) {
@@ -189,10 +221,20 @@ final class ComposerVendors
     /** @return array<mixed> */
     private function readMap(string $path): array
     {
-        if (!is_file($path) || ($source = @file_get_contents($path)) === false) {
+        $path = realpath($path);
+
+        if ($path === false || !is_file($path) || ($source = @file_get_contents($path)) === false) {
             return [];
         }
 
+        $parse = fn (): array => $this->parseMap($source, dirname($path));
+
+        return $this->metadata?->remember('composer-map', $path, hash('sha256', $source), $parse) ?? $parse();
+    }
+
+    /** @return array<mixed> */
+    private function parseMap(string $source, string $directory): array
+    {
         $this->parser ??= (new ParserFactory())->createForHostVersion();
         try {
             $statements = $this->parser->parse($source) ?? [];
@@ -200,7 +242,6 @@ final class ComposerVendors
             return [];
         }
 
-        $directory = dirname($path);
         $vars = [];
         foreach ($statements as $statement) {
             if ($statement instanceof Stmt\Expression && $statement->expr instanceof Expr\Assign

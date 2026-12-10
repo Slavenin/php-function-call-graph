@@ -1,3 +1,32 @@
+# PHP Call Graph 0.3.0
+
+Keep one SQLite graph up to date as you edit files or switch Git branches.
+The web explorer can keep reading the previous graph until the new one is ready.
+
+## What changed
+
+- Run `pcg --watch` to follow Git changes. Enable `watch.local_changes` to
+  include uncommitted edits. A Bash loop starts PHP only for a build.
+- Reuse PHPStan results, Composer maps and compiled Symfony metadata across
+  builds. The SQLite analysis cache tracks dependencies and symbol references
+  to find files that need another pass.
+- Set `workers` in YAML or pass `--workers=4` to analyse large batches in
+  parallel. The default is one worker.
+- Export static calls directly to SQLite at vendor depth zero or one.
+  Trace imports, test runs and manual async maps still use the graph builder.
+- Update changed groups of calls in a temporary copy of the graph.
+  A writer lock prevents simultaneous updates to the same output.
+
+## Upgrading from 0.2.0
+
+Rebuild the CLI image with `docker compose build php` for `fd-find`, Git and
+`pcntl`. Keep the same cache mount and project path inside Docker. The first
+build imports compatible JSON cache entries and leaves the original files
+in place. Incompatible graph databases are rebuilt automatically.
+
+[Watch mode](README.md#watch-mode) ·
+[Фоновая индексация](README.ru.md#фоновая-индексация)
+
 # PHP Call Graph 0.2.0
 
 Search a whole PHP project by class or method and see which entry points can

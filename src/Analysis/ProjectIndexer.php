@@ -4,11 +4,13 @@ declare(strict_types=1);
 
 namespace PhpCallGraph\Analysis;
 
+use Composer\InstalledVersions;
 use PhpCallGraph\Cache\IndexCache;
-use PhpCallGraph\PhpStan\AncestryStorage;
+use PhpCallGraph\Cache\MetadataCache;
 use PhpCallGraph\PhpStan\CallRecord;
 use PhpCallGraph\PhpStan\PhpStanCallCollector;
 use PhpCallGraph\Support\PhpName;
+use PhpCallGraph\Symfony\ProxyCallSites;
 use PhpParser\Error;
 use PhpParser\Node;
 use PhpParser\Node\Expr;
@@ -19,13 +21,40 @@ use PhpParser\NodeTraverser;
 use PhpParser\NodeVisitor\NameResolver;
 use PhpParser\Parser;
 use PhpParser\ParserFactory;
-use Symfony\Component\Finder\Finder;
 
 final class ProjectIndexer
 {
+    private const NAME_RESOLUTION = [
+        'preserveOriginalNames' => true,
+        'replaceNodes' => true,
+    ];
+
+    private ?IndexCache $pendingCache = null;
+
+    public function __construct(private readonly bool $guardedBuild = false, private readonly int $workers = 1)
+    {
+    }
+
+    public function __destruct()
+    {
+        $this->pendingCache?->finish();
+    }
+
+    public function commitState(): void
+    {
+        try {
+            $this->pendingCache?->commit();
+        } finally {
+            $this->pendingCache?->finish();
+            $this->pendingCache = null;
+        }
+    }
+
     /**
      * @param array<string, string> $containerMap
      * @param null|callable(string, array<string, mixed>): void $progress
+     * @param ?array<string, string> $phpHashes
+     * @param null|callable(): void $afterAnalysis
      */
     public function index(
         string $projectRoot,
@@ -39,9 +68,13 @@ final class ProjectIndexer
         ?string $vendorDir = null,
         ?string $target = null,
         ?ComposerVendors $vendors = null,
+        ?ProjectFiles $projectFiles = null,
+        ?array $phpHashes = null,
+        ?callable $afterAnalysis = null,
     ): ProjectIndex {
-        $index = new ProjectIndex($containerMap);
-        $parser = (new ParserFactory())->createForHostVersion();
+        $this->pendingCache?->finish();
+        $this->pendingCache = null;
+        $services = $containerMap;
         ksort($containerMap);
         $cache = new IndexCache(
             $projectRoot,
@@ -50,118 +83,364 @@ final class ProjectIndexer
             $cacheDir,
         );
 
-        $progress?->__invoke('message', ['message' => 'Discovering PHP files']);
-        $vendors ??= new ComposerVendors($projectRoot, $includeTests, $vendorDir);
-        $files = $this->phpFiles($projectRoot, $vendors, $includeTests);
+        $vendors ??= new ComposerVendors($projectRoot, $includeTests, $vendorDir, new MetadataCache($useCache, $cacheDir));
+        $files = ($projectFiles ?? ProjectFiles::discover($projectRoot, $includeTests, $vendors->excludedPaths()))->php;
         $progress?->__invoke('message', ['message' => sprintf('Discovered %d PHP files', count($files))]);
+        $cache->start($files);
+        $gcWasEnabled = gc_enabled();
 
-        /** @var list<string> $toAnalyze Files with no valid cache entry: re-parse and re-run PHPStan. */
-        $toAnalyze = [];
-        /** @var array<string, array{classes: list<ClassInfo>, methods: list<MethodInfo>}> $freshDeclarations */
-        $freshDeclarations = [];
-        /** @var array<string, string> $hashes */
-        $hashes = [];
-        /** @var CallRecord[] $cachedRecords */
-        $cachedRecords = [];
-        $cacheHits = 0;
+        try {
+            return $this->build($projectRoot, $includeVendor, $containerMap, $services, $progress, $vendorDepth, $vendorDir, $target, $vendors, $files, $phpHashes, $afterAnalysis, $cache);
+        } catch (\PDOException|\JsonException $error) {
+            if (!$cache->enabled()) {
+                throw $error;
+            }
+            $cache->finish();
+            $this->pendingCache = null;
 
+            if ($gcWasEnabled && !gc_enabled()) {
+                gc_enable();
+            }
+            $progress?->__invoke('message', ['message' => 'Could not use analysis cache: ' . $error->getMessage()]);
+
+            return $this->build($projectRoot, $includeVendor, $containerMap, $services, $progress, $vendorDepth, $vendorDir, $target, $vendors, $files, $phpHashes, $afterAnalysis, new IndexCache($projectRoot, false));
+        } finally {
+            if ($this->pendingCache !== $cache) {
+                $cache->finish();
+            }
+        }
+    }
+
+    private function build(
+        string $projectRoot,
+        bool $includeVendor,
+        array $containerMap,
+        array $services,
+        ?callable $progress,
+        int $vendorDepth,
+        ?string $vendorDir,
+        ?string $target,
+        ComposerVendors $vendors,
+        array $files,
+        ?array $phpHashes,
+        ?callable $afterAnalysis,
+        IndexCache $cache,
+    ): ProjectIndex {
+        $index = new ProjectIndex($services, $cache);
+        $parser = (new ParserFactory())->createForHostVersion();
+        $useCache = $cache->enabled();
+        $environment = $useCache ? $this->environmentFingerprint($projectRoot, $vendors, $vendorDir) : '';
+        $previousState = $cache->state();
+        $previousFiles = $previousState['files'] ?? [];
+        $deleted = array_diff_key($previousFiles, array_fill_keys($files, true));
+        $changed = array_fill_keys(array_keys($deleted), true);
+        $rebuild = $previousState !== null
+            ? $environment !== $previousState['environment']
+            : $cache->hasDeletedLegacyEntries();
+        $state = [];
+        $declarations = [];
+        $ready = [];
+        $dirty = [];
+        $cached = [];
+        $references = [];
+        $jobs = [];
+
+        $entries = $cache->declarations();
         $progress?->__invoke('start', ['phase' => 'Pass 1/2: declarations', 'total' => count($files)]);
         foreach ($files as $file) {
+            $previous = $previousFiles[$file] ?? null;
+            $hash = $useCache ? ($phpHashes[$file] ?? $cache->hash($file)) : '';
+            $generation = $previous['generation'] ?? null;
+
+            while ($entries->valid() && strcmp($entries->current()['path'], $file) < 0) {
+                $entries->next();
+            }
+            $row = $entries->current();
             $entry = null;
-            if ($useCache) {
-                $hashes[$file] = $cache->hash($file);
-                $entry = $cache->get($file, $hashes[$file]);
+
+            if ($row !== null && $row['path'] === $file && $row['hash'] === $hash && $row['generation'] === $generation
+                && ($previousState === null || ($previous['hash'] ?? null) === $hash)) {
+                $entry = $cache->restore($row);
             }
 
             if ($entry !== null) {
-                foreach ($entry['classes'] as $class) {
-                    $index->addClass($class);
+                $this->restoreDeclarations($index, $entry);
+                $declarations[$file] = ['classes' => $entry['classes'], 'methods' => $entry['methods']];
+                $jobs[$file] = [$entry['callCount'], $entry['seeds']];
+                $ready[$file] = $cached[$file] = true;
+                $state[$file] = ['hash' => $hash, 'symbols' => $previous['symbols'] ?? null, 'generation' => $generation];
+
+                if ($entry['proxyFacts'] !== null) {
+                    $index->proxyFacts[$file] = $entry['proxyFacts'];
                 }
-                foreach ($entry['methods'] as $method) {
-                    $index->addMethod($method);
-                }
-                foreach ($entry['calls'] as $record) {
-                    $cachedRecords[] = $record;
-                }
-                ++$cacheHits;
+
                 $progress?->__invoke('advance', ['file' => $file]);
                 continue;
             }
 
-            $stmts = $this->parseFile($parser, $file);
+            $symbols = null;
+            $fileSymbols = $useCache ? new FileSymbols(options: self::NAME_RESOLUTION) : null;
+            $stmts = $this->parseFile($parser, $file, $fileSymbols);
+
             if ($stmts !== null) {
-                $declarations = $this->collectDeclarations($index, $stmts, $file, $projectRoot);
+                $declared = $this->collectDeclarations($index, $stmts, $file, $projectRoot);
+                $ready[$file] = true;
+                $dirty[$file] = true;
+
                 if ($useCache) {
-                    $freshDeclarations[$file] = $declarations;
+                    $declarations[$file] = $declared;
+                    $symbols = $fileSymbols->declarations();
+                    $references[$file] = $fileSymbols->references();
                 }
-                $toAnalyze[] = $file;
+            } elseif ($this->guardedBuild) {
+                throw new \RuntimeException(sprintf('Could not parse %s', $file));
             } else {
                 $progress?->__invoke('message', ['message' => sprintf('Could not parse %s', $file)]);
             }
-            unset($stmts, $declarations);
+
+            if ($useCache && ($previousState === null || ($previous['hash'] ?? null) !== $hash)) {
+                $changed[$file] = true;
+                $rebuild = $rebuild || $previousState === null;
+            }
+            $state[$file] = ['hash' => $hash, 'symbols' => $symbols, 'generation' => ''];
+            unset($stmts, $declared, $fileSymbols);
             $progress?->__invoke('advance', ['file' => $file]);
         }
+        unset($entries, $row, $entry);
         $progress?->__invoke('finish', ['phase' => 'Pass 1/2: declarations']);
+
+        if ($rebuild) {
+            $dirty += $ready;
+        } elseif ($changed !== []) {
+            $symbols = $this->changedSymbols($changed, $previousFiles, $state);
+            $changed += $symbols === null ? $cached : $cache->symbolUsers($symbols);
+            $dirty += $cache->dependentFiles(array_keys($changed));
+        }
+        $toAnalyze = array_keys(array_intersect_key($ready, $dirty));
+        $declarations = array_intersect_key($declarations, $dirty);
+        $cacheHits = count($cached) - count(array_intersect_key($cached, $dirty));
+        $jobs = array_diff_key($jobs, $dirty);
+        unset($cached, $ready, $dirty);
 
         if ($useCache) {
             $progress?->__invoke('message', ['message' => sprintf('Cache dir: %s', $cache->directory())]);
             $progress?->__invoke('message', ['message' => sprintf('Cache: %d/%d files reused, %d to (re)analyze', $cacheHits, count($files), count($toAnalyze))]);
         }
 
-        $freshRecords = [];
+        $recordsByFile = [];
         $completed = [];
+        $dependencies = [];
+
         if ($toAnalyze !== []) {
-            $result = (new PhpStanCallCollector())->collect($projectRoot, $files, $toAnalyze, $this->propertyTypes($index), $progress, $containerMap);
-            $freshRecords = $result['calls'];
-            $completed = $result['completed'];
-            $index->addAncestry(AncestryStorage::all());
+            foreach ($declarations as $declaration) {
+                foreach ($declaration['classes'] as $class) {
+                    $class->ancestors = [];
+                }
+            }
+            $cache->disconnect();
+            $collector = new PhpStanCallCollector($cache->baseDirectory());
+            $result = $collector->collect($projectRoot, $files, $toAnalyze, $this->propertyTypes($index), $progress, $containerMap, workers: $this->workers);
+            $index->addAncestry($result['ancestry']);
+            foreach ($result['calls'] as $record) {
+                $recordsByFile[$record->file][] = $record;
+            }
+            foreach ($recordsByFile as $file => $records) {
+                $classes = [];
+                foreach ($records as $record) {
+                    if ($record->calleeMethod !== '') {
+                        $classes[$record->calleeClass] = true;
+                    }
+                }
+                $jobs[$file] = [count($records), array_keys($classes)];
+            }
+
+            if ($useCache) {
+                $generation = bin2hex(random_bytes(12));
+                $completed = $result['completed'];
+                $dependencies = $result['dependencies'];
+                foreach ($toAnalyze as $file) {
+                    $state[$file]['generation'] = '';
+                }
+                foreach ($completed as $file) {
+                    if (!array_key_exists($file, $references)) {
+                        $fileSymbols = new FileSymbols(options: self::NAME_RESOLUTION);
+
+                        if ($this->parseFile($parser, $file, $fileSymbols) !== null) {
+                            $state[$file]['symbols'] = $fileSymbols->declarations();
+                            $references[$file] = $fileSymbols->references();
+                        }
+                    }
+                    $state[$file]['generation'] = $generation;
+                }
+            }
+            unset($result, $records);
         } elseif ($cacheHits === count($files)) {
             $progress?->__invoke('message', ['message' => 'All files served from cache; skipping PHPStan pass']);
         }
 
-        if ($cache->enabled()) {
-            /** @var array<string, CallRecord[]> $recordsByFile */
-            $recordsByFile = [];
-            foreach ($freshRecords as $record) {
-                $recordsByFile[$record->file][] = $record;
-            }
-            foreach ($completed as $file) {
-                $declaration = $freshDeclarations[$file];
-                $cache->put($file, $hashes[$file], $declaration['classes'], $declaration['methods'], $recordsByFile[$file] ?? []);
-            }
-        }
+        $afterAnalysis?->__invoke();
 
-        $records = array_merge($cachedRecords, $freshRecords);
+        // Preserve the sorted source order after incremental analysis appends fresh records.
+        ksort($jobs, SORT_STRING);
+        $jobs = array_filter($jobs, static fn (array $job): bool => $job[0] !== 0);
+        $resolvedWrites = [];
         $vendorScopes = [];
-
-        if ($includeVendor && $vendorDepth === 1 && count($vendors->targetScopes()) > 1) {
-            $this->indexVendorLeaves($index, $parser, $vendors, $projectRoot, $files, $records, $target, $progress);
-
-            return $index;
-        }
+        $deep = $includeVendor && $vendorDepth > 1;
 
         if ($includeVendor && $vendorDepth > 0) {
-            $vendorScopes = $this->hydrateVendors($index, $parser, $vendors, $projectRoot, $files, $records, $vendorDepth, $target, $progress);
+            $vendorCache = new IndexCache($projectRoot, $useCache, 'vendor-declarations', $cache->baseDirectory());
+            $vendorCache->start();
+
+            try {
+                $vendorCache->begin();
+
+                if ($vendorDepth === 1 && count($vendors->targetScopes()) > 1) {
+                    $dispatch = $useCache ? $this->dispatchFingerprint($environment, $index->classes, $index->methods) : null;
+                    $this->indexVendorLeaves($index, $parser, $vendors, $vendorCache, $projectRoot, $files, $jobs, $recordsByFile, $target, $progress, $dispatch, $state, $resolvedWrites);
+                } else {
+                    $frontier = [];
+
+                    if ($deep) {
+                        foreach ($jobs as $file => $_) {
+                            $records = $recordsByFile[$file] ?? $cache->calls($file, $state[$file]['hash'], $state[$file]['generation']);
+                            array_push($frontier, ...$records);
+                        }
+                    }
+                    $vendorScopes = $this->hydrateVendors($index, $parser, $vendors, $vendorCache, $projectRoot, $files, $frontier, $vendorDepth, $target, $progress, seeds: $jobs);
+
+                    if ($deep) {
+                        $recordsByFile = [];
+                        $jobs = [];
+                        foreach ($frontier as $record) {
+                            $recordsByFile[$record->file][] = $record;
+                        }
+                        foreach ($recordsByFile as $file => $records) {
+                            $jobs[$file] = [count($records), []];
+                        }
+                        unset($frontier, $records);
+                    }
+                }
+                $vendorCache->commit();
+            } finally {
+                $vendorCache->finish();
+            }
         }
 
-        $this->applyPhpStanCalls($index, $records, $progress, $vendors, $vendorScopes, $vendorDepth === 1);
+        if (!$includeVendor || $vendorDepth !== 1 || count($vendors->targetScopes()) <= 1) {
+            $dispatch = $useCache && !$deep
+                ? $this->dispatchFingerprint(serialize([$environment, $vendorScopes]), $index->classes, $index->methods)
+                : null;
+            $this->applyPhpStanCalls($index, $jobs, $recordsByFile, $progress, $vendors, $vendorScopes, $vendorDepth === 1, [], $dispatch, $state, 'project', $resolvedWrites);
+        }
+
+        if ($useCache) {
+            $progress?->__invoke('message', ['message' => sprintf('Raw PHPStan cache: %d files loaded', $cache->loadedCalls())]);
+            $stateChanged = $previousState !== ['environment' => $environment, 'files' => $state];
+
+            if ($stateChanged || $completed !== [] || $resolvedWrites !== []) {
+                $cache->begin();
+                foreach ($deleted as $file => $_) {
+                    $cache->forget($file);
+                }
+                foreach ($completed as $file) {
+                    $declaration = $declarations[$file];
+                    $facts = $index->proxyFacts[$file] ?? null;
+                    $cache->put(
+                        $file, $state[$file]['hash'], $declaration['classes'], $declaration['methods'],
+                        $recordsByFile[$file] ?? [], is_string($facts) ? $facts : null,
+                        $dependencies[$file], $state[$file]['generation'], $references[$file] ?? null,
+                    );
+                }
+                foreach ($resolvedWrites as $scope => [$fingerprint, $rows]) {
+                    $cache->putResolvedCalls($scope, $fingerprint, $rows);
+                }
+
+                if ($stateChanged) {
+                    $cache->putState($environment, $state);
+                }
+
+                if ($this->guardedBuild) {
+                    $this->pendingCache = $cache;
+                } else {
+                    $cache->commit();
+                }
+            }
+        }
 
         return $index;
     }
 
     /**
+     * Order matters because visual callers use the first matching implementation.
+     * @param array<string, ClassInfo> $classes
+     * @param array<string, MethodInfo> $methods
+     */
+    private function dispatchFingerprint(string $seed, array $classes, array $methods): string
+    {
+        $hash = hash_init('sha256');
+        hash_update($hash, serialize($seed));
+        foreach ($classes as $class) {
+            $localMethods = [];
+            foreach ($class->methods as $name => $method) {
+                $localMethods[$name] = [$method->id, $method->abstract];
+            }
+            hash_update($hash, serialize([$class->name, $class->parent, $class->abstractContract, $class->interfaces, $class->ancestors, $localMethods]));
+        }
+        foreach ($methods as $method) {
+            hash_update($hash, serialize([$method->id, $method->paramTypes, $method->minArgs, $method->variadic, $method->vendor ? $method->file : null]));
+        }
+
+        return hash_final($hash);
+    }
+
+    private function environmentFingerprint(string $projectRoot, ComposerVendors $vendors, ?string $vendorDir): string
+    {
+        $files = array_unique([...$vendors->analysisInputs(), ...PhpStanCallCollector::analysisInputs($projectRoot)]);
+        sort($files, SORT_STRING);
+        $fingerprint = hash_init('sha256');
+        hash_update($fingerprint, serialize([PHP_VERSION, InstalledVersions::getReference('phpstan/phpstan'), $vendorDir]));
+        foreach ($files as $file) {
+            clearstatcache(true, $file);
+            hash_update($fingerprint, serialize([$file, is_file($file) ? (hash_file('sha256', $file) ?: null) : null]));
+        }
+
+        return hash_final($fingerprint);
+    }
+
+    /** @return ?list<string> Null when a legacy snapshot lacks symbol fingerprints. */
+    private function changedSymbols(array $changed, array $previous, array $current): ?array
+    {
+        $symbols = [];
+        foreach ($changed as $file => $_) {
+            $before = isset($previous[$file]) ? $previous[$file]['symbols'] : [];
+            $after = $current[$file]['symbols'] ?? [];
+
+            if (!is_array($before)) {
+                return null;
+            }
+
+            foreach ([...array_diff($before, $after), ...array_diff($after, $before)] as $symbol) {
+                $symbols[strstr($symbol, '::', true)] = true;
+            }
+        }
+
+        return array_map(strval(...), array_keys($symbols));
+    }
+
+    /**
      * @param list<string> $files
-     * @param list<CallRecord> $records
+     * @param array<string, array{int, list<string>}> $jobs
+     * @param array<string, list<CallRecord>> $recordsByFile
      * @param null|callable(string, array<string, mixed>): void $progress
      */
-    private function indexVendorLeaves(ProjectIndex $index, Parser $parser, ComposerVendors $vendors, string $projectRoot, array $files, array $records, ?string $target, ?callable $progress): void
+    private function indexVendorLeaves(ProjectIndex $index, Parser $parser, ComposerVendors $vendors, IndexCache $vendorCache, string $projectRoot, array $files, array $jobs, array $recordsByFile, ?string $target, ?callable $progress, ?string $dispatch, array $state, array &$writes): void
     {
         $groups = [];
         $variants = [];
         $hashes = [];
 
-        foreach ($records as $record) {
-            $groups[$vendors->scope($record->file) ?? ''][] = $record;
+        foreach ($jobs as $file => $job) {
+            $groups[$vendors->scope($file) ?? ''][$file] = $job;
         }
 
         $vendorTarget = $target === null ? null : substr($target, 0, strrpos($target, '@') ?: strlen($target));
@@ -176,10 +455,13 @@ final class ProjectIndexer
         foreach ($groups as $scope => $group) {
             // The project MethodInfo objects stay shared so calls append to the same graph.
             $scoped = clone $index;
-            $bindings = $this->hydrateVendors($scoped, $parser, $vendors, $projectRoot, $files, $group, 1, $scope === '' ? null : $vendorTarget, $progress, $scope);
+            $frontier = [];
+            $bindings = $this->hydrateVendors($scoped, $parser, $vendors, $vendorCache, $projectRoot, $files, $frontier, 1, $scope === '' ? null : $vendorTarget, $progress, $scope, $group);
             $aliases = [];
 
-            foreach (array_diff_key($scoped->classes, $index->classes) as $class) {
+            $classes = array_diff_key($scoped->classes, $index->classes);
+            $methods = [];
+            foreach ($classes as $class) {
                 $hash = $hashes[$class->file] ??= hash_file('sha256', $class->file);
 
                 if ($hash === false) {
@@ -189,10 +471,16 @@ final class ProjectIndexer
                 $variants[$class->name][$hash] ??= $class;
                 foreach ($class->methods as $method) {
                     $aliases[$method->id] = $method->id . '@' . $hash;
+                    $methods[$method->id] = $method;
                 }
             }
 
-            $this->applyPhpStanCalls($scoped, $group, $progress, $vendors, $bindings, true, $aliases);
+            $fingerprint = $dispatch === null ? null : $this->dispatchFingerprint(
+                serialize([$dispatch, $bindings, $aliases]),
+                $classes,
+                $methods,
+            );
+            $this->applyPhpStanCalls($scoped, $group, $recordsByFile, $progress, $vendors, $bindings, true, $aliases, $fingerprint, $state, 'installation:' . $scope, $writes);
         }
 
         $uniqueIds = [];
@@ -236,7 +524,7 @@ final class ProjectIndexer
      * @param null|callable(string, array<string, mixed>): void $progress
      * @return array<string, string> Installed scope per hydrated file
      */
-    private function hydrateVendors(ProjectIndex $index, Parser $parser, ComposerVendors $vendors, string $projectRoot, array $projectFiles, array &$records, int $depth, ?string $target, ?callable $progress, ?string $targetScope = null): array
+    private function hydrateVendors(ProjectIndex $index, Parser $parser, ComposerVendors $vendors, IndexCache $vendorCache, string $projectRoot, array $projectFiles, array &$records, int $depth, ?string $target, ?callable $progress, ?string $targetScope = null, array $seeds = []): array
     {
         $seen = [];
         $vendorScopes = [];
@@ -249,7 +537,7 @@ final class ProjectIndexer
         if ($target !== null && !isset($index->methods[$target]) && str_contains($target, '::')) {
             [$class, $method] = explode('::', $target, 2);
             foreach ($targetScope === null ? $vendors->targetScopes() : [$targetScope] as $scope) {
-                $this->loadVendorClass($index, $parser, $vendors, $projectRoot, $scope, $class, $depth, $seen, $loaded, $vendorScopes);
+                $this->loadVendorClass($index, $parser, $vendors, $vendorCache, $projectRoot, $scope, $class, $depth, $seen, $loaded, $vendorScopes);
             }
 
             if (($methodInfo = $index->classes[$class]->methods[strtolower($method)] ?? null)?->vendor) {
@@ -257,12 +545,28 @@ final class ProjectIndexer
             }
         }
 
+        if ($depth === 1) {
+            foreach ($seeds as $file => [, $classes]) {
+                $scope = $targetScope === '' ? null : ($targetScope ?? $vendors->scope($file));
+
+                if ($scope === null) {
+                    continue;
+                }
+
+                foreach ($classes as $class) {
+                    $this->loadVendorClass($index, $parser, $vendors, $vendorCache, $projectRoot, $scope, $class, $depth, $seen, $loaded, $vendorScopes);
+                }
+            }
+
+            return $vendorScopes;
+        }
+
         for ($level = 1; $level <= $depth && $frontier !== []; ++$level) {
             foreach ($frontier as $record) {
-                $scope = $vendorScopes[$record->file] ?? $vendors->scope($record->file);
+                $scope = $targetScope === '' ? null : ($targetScope ?? $vendorScopes[$record->file] ?? $vendors->scope($record->file));
 
                 if ($scope !== null && $record->calleeMethod !== '') {
-                    $this->loadVendorClass($index, $parser, $vendors, $projectRoot, $scope, $record->calleeClass, $depth, $seen, $loaded, $vendorScopes);
+                    $this->loadVendorClass($index, $parser, $vendors, $vendorCache, $projectRoot, $scope, $record->calleeClass, $depth, $seen, $loaded, $vendorScopes);
                 }
             }
 
@@ -298,16 +602,21 @@ final class ProjectIndexer
             }
 
             if ($toAnalyze !== []) {
-                $result = (new PhpStanCallCollector())->collect(
+                $index->fileCache?->disconnect();
+                $vendorCache->commit();
+                $vendorCache->disconnect();
+                $result = (new PhpStanCallCollector($vendorCache->baseDirectory()))->collect(
                     $projectRoot,
                     array_merge($projectFiles, array_keys($vendorScopes)),
                     array_keys($toAnalyze),
                     $this->propertyTypes($index),
                     $progress,
                     $index->services,
+                    workers: $this->workers,
                 );
+                $vendorCache->begin();
                 $analyzed += $toAnalyze;
-                $index->addAncestry(AncestryStorage::all());
+                $index->addAncestry($result['ancestry']);
                 foreach ($result['calls'] as $record) {
                     $byCaller[$record->caller][] = $record;
                 }
@@ -331,7 +640,7 @@ final class ProjectIndexer
      * @param array<string, true> $loaded
      * @param array<string, string> $vendorScopes
      */
-    private function loadVendorClass(ProjectIndex $index, Parser $parser, ComposerVendors $vendors, string $projectRoot, string $scope, string $class, int $depth, array &$seen, array &$loaded, array &$vendorScopes): void
+    private function loadVendorClass(ProjectIndex $index, Parser $parser, ComposerVendors $vendors, IndexCache $vendorCache, string $projectRoot, string $scope, string $class, int $depth, array &$seen, array &$loaded, array &$vendorScopes): void
     {
         while (!isset($seen[$scope][$class])) {
             $seen[$scope][$class] = true;
@@ -339,24 +648,18 @@ final class ProjectIndexer
 
             if ($path !== null && !isset($loaded[$path])) {
                 $loaded[$path] = true;
-                $stmts = $this->parseFile($parser, $path);
+                foreach ($this->vendorClasses($parser, $vendorCache, $path, $projectRoot) as $info) {
+                    $existing = $index->classes[$info->name] ?? null;
 
-                if ($stmts !== null) {
-                    $candidate = new ProjectIndex();
-                    $declarations = $this->collectDeclarations($candidate, $stmts, $path, $projectRoot, vendor: true);
-                    foreach ($declarations['classes'] as $info) {
-                        $existing = $index->classes[$info->name] ?? null;
-
-                        // shortcut: byte-identical declaration copies are interchangeable at depth one. Analyzing bodies needs installation-specific IDs.
-                        if ($existing === null) {
-                            $index->addClass($info);
-                            foreach ($info->methods as $method) {
-                                $index->addMethod($method);
-                            }
-                            $vendorScopes[$path] = $scope;
-                        } elseif ($existing->file !== $path && ($depth > 1 || !$vendors->sameSource($existing->file, $path))) {
-                            $this->vendorConflict($info->name, $existing->file, $path);
+                    // shortcut: byte-identical declaration copies are interchangeable at depth one. Analyzing bodies needs installation-specific IDs.
+                    if ($existing === null) {
+                        $index->addClass($info);
+                        foreach ($info->methods as $method) {
+                            $index->addMethod($method);
                         }
+                        $vendorScopes[$path] = $scope;
+                    } elseif ($existing->file !== $path && ($depth > 1 || !$vendors->sameSource($existing->file, $path))) {
+                        $this->vendorConflict($info->name, $existing->file, $path);
                     }
                 }
             }
@@ -371,6 +674,42 @@ final class ProjectIndexer
                 break;
             }
         }
+    }
+
+    /** @param array{classes: list<ClassInfo>, methods: list<MethodInfo>} $entry */
+    private function restoreDeclarations(ProjectIndex $index, array $entry): void
+    {
+        foreach ($entry['classes'] as $class) {
+            $index->addClass($class);
+        }
+        foreach ($entry['methods'] as $method) {
+            $index->addMethod($method);
+        }
+    }
+
+    /** @return list<ClassInfo> */
+    private function vendorClasses(Parser $parser, IndexCache $cache, string $path, string $projectRoot): array
+    {
+        $hash = $cache->enabled() ? $cache->hash($path) : '';
+        $entry = $cache->get($path, $hash);
+        $candidate = new ProjectIndex();
+
+        if ($entry !== null) {
+            $this->restoreDeclarations($candidate, $entry);
+
+            return $entry['classes'];
+        }
+
+        $stmts = $this->parseFile($parser, $path);
+
+        if ($stmts === null) {
+            return [];
+        }
+
+        $entry = $this->collectDeclarations($candidate, $stmts, $path, $projectRoot, vendor: true);
+        $cache->put($path, $hash, $entry['classes'], $entry['methods'], []);
+
+        return $entry['classes'];
     }
 
     private function vendorConflict(string $class, string $first, string $second): never
@@ -408,22 +747,86 @@ final class ProjectIndexer
     }
 
     /**
-     * @param CallRecord[] $records
+     * @param array<string, array{int, list<string>}> $jobs
+     * @param array<string, list<CallRecord>> $recordsByFile
      * @param null|callable(string, array<string, mixed>): void $progress
      * @param array<string, string> $vendorScopes
      * @param array<string, string> $vendorAliases
      */
-    private function applyPhpStanCalls(ProjectIndex $index, array $records, ?callable $progress, ComposerVendors $vendors, array $vendorScopes, bool $shareIdentical, array $vendorAliases = []): void
-    {
-        /** @var array<string, list<string>> $methodResolutionCache */
+    private function applyPhpStanCalls(
+        ProjectIndex $index,
+        array $jobs,
+        array $recordsByFile,
+        ?callable $progress,
+        ComposerVendors $vendors,
+        array $vendorScopes,
+        bool $shareIdentical,
+        array $vendorAliases,
+        ?string $fingerprint,
+        array $state,
+        string $scope,
+        array &$writes,
+    ): void {
+        $cache = $index->fileCache;
+        $previous = $fingerprint === null ? [] : $cache->resolvedCalls($scope, $fingerprint);
         $methodResolutionCache = [];
-        /** @var array<string, string|null> $visualResolutionCache */
         $visualResolutionCache = [];
+        $updated = [];
+        $reused = 0;
+        $total = array_sum(array_column($jobs, 0));
+        $progress?->__invoke('start', ['phase' => 'Resolving PHPStan calls', 'total' => $total]);
+        foreach ($jobs as $file => [$count]) {
+            $generation = $state[$file]['generation'] ?? null;
+            $version = $generation ?? (isset($state[$file]) ? 'legacy:' . $state[$file]['hash'] : null);
+            $entry = $previous[$file] ?? null;
+            $rows = null;
 
-        $progress?->__invoke('start', ['phase' => 'Resolving PHPStan calls', 'total' => count($records)]);
-        foreach ($records as $record) {
-            $method = $index->methods[$record->caller] ?? null;
-            if ($method === null) {
+            if ($version !== null && $version !== '' && $entry !== null && $entry['generation'] === $version && hash('xxh128', $entry['payload']) === $entry['checksum']) {
+                $rows = json_decode($entry['payload'], true);
+            }
+
+            if (is_array($rows)) {
+                ++$reused;
+                $progress?->__invoke('advance', ['count' => $count]);
+            } else {
+                $records = $recordsByFile[$file] ?? $cache->calls($file, $state[$file]['hash'], $generation);
+                $rows = [];
+
+                foreach ($this->resolveCallRows($index, $records, $progress, $vendors, $vendorScopes, $shareIdentical, $vendorAliases, $methodResolutionCache, $visualResolutionCache) as [$offset, $callee, $visualFrom]) {
+                    $record = $records[$offset];
+                    $rows[] = [$record->caller, $callee, $record->label, $record->line, $visualFrom];
+                }
+
+                if ($fingerprint !== null && $version !== null && $version !== '') {
+                    $updated[$file] = [$generation, $rows];
+                }
+            }
+
+            foreach ($rows as [$caller, $callee, $label, $line, $visualFrom]) {
+                $index->methods[$caller]->calls[] = new CallSite($caller, $callee, $label, $file, $line, true, $visualFrom);
+            }
+        }
+        $progress?->__invoke('finish', ['phase' => 'Resolving PHPStan calls']);
+
+        if ($updated !== []) {
+            $writes[$scope] = [$fingerprint, $updated];
+        }
+
+        if ($fingerprint !== null && $jobs !== []) {
+            $progress?->__invoke('message', ['message' => sprintf('Resolved calls cache: %d/%d files reused', $reused, count($jobs))]);
+        }
+    }
+
+    /**
+     * @param list<CallRecord> $records
+     * @param array<string, list<string>> $methodResolutionCache
+     * @param array<string, string|null> $visualResolutionCache
+     * @return \Generator<array{int, string, ?string}>
+     */
+    private function resolveCallRows(ProjectIndex $index, array $records, ?callable $progress, ComposerVendors $vendors, array $vendorScopes, bool $shareIdentical, array $vendorAliases, array &$methodResolutionCache, array &$visualResolutionCache): \Generator
+    {
+        foreach ($records as $offset => $record) {
+            if (!isset($index->methods[$record->caller])) {
                 $progress?->__invoke('advance');
                 continue;
             }
@@ -435,7 +838,7 @@ final class ProjectIndexer
                     continue;
                 }
 
-                $method->calls[] = new CallSite($record->caller, $callee, $record->label, $record->file, $record->line, true);
+                yield [$offset, $callee, null];
                 $progress?->__invoke('advance');
                 continue;
             }
@@ -472,58 +875,21 @@ final class ProjectIndexer
                     $visualFrom = $visualResolutionCache[$visualKey] ??= $index->resolveMethod($record->visualFromClass, $record->visualFromMethod);
                 }
 
-                $method->calls[] = new CallSite(
-                    $record->caller,
+                yield [
+                    $offset,
                     $vendorAliases[$callee] ?? $callee,
-                    $record->label,
-                    $record->file,
-                    $record->line,
-                    true,
                     $vendorAliases[$visualFrom] ?? $visualFrom,
-                );
+                ];
             }
             $progress?->__invoke('advance');
         }
-        $progress?->__invoke('finish', ['phase' => 'Resolving PHPStan calls']);
-    }
-
-    /** @return list<string> */
-    private function phpFiles(string $projectRoot, ComposerVendors $vendors, bool $includeTests): array
-    {
-        $finder = Finder::create()
-            ->files()
-            ->name('*.php')
-            ->ignoreDotFiles(true)
-            ->ignoreVCS(true)
-            ->in($projectRoot);
-
-        $finder
-            ->exclude(['vendor', 'node_modules', ...$vendors->excludedPaths()])
-            ->notPath('#(^|/)var/cache/#')
-            ->notPath('#(^|/)var/log/#');
-
-        if (!$includeTests) {
-            $finder
-                ->notPath('#(^|/)(tests?|Tests?)(/|$)#')
-                ->notPath('#(^|/)spec(/|$)#')
-                ->notPath('#(^|/)features(/|$)#');
-        }
-
-        $files = [];
-        foreach ($finder as $file) {
-            $files[] = $file->getRealPath() ?: $file->getPathname();
-        }
-
-        sort($files);
-
-        return $files;
     }
 
     /**
      * @param object $parser
      * @return list<Stmt>|null
      */
-    private function parseFile(object $parser, string $file): ?array
+    private function parseFile(object $parser, string $file, ?FileSymbols $symbols = null): ?array
     {
         $source = @file_get_contents($file);
         if ($source === false) {
@@ -536,11 +902,7 @@ final class ProjectIndexer
                 return null;
             }
 
-            $traverser = new NodeTraverser();
-            $traverser->addVisitor(new NameResolver(null, [
-                'preserveOriginalNames' => true,
-                'replaceNodes' => true,
-            ]));
+            $traverser = new NodeTraverser($symbols ?? new NameResolver(options: self::NAME_RESOLUTION));
 
             return $traverser->traverse($stmts);
         } catch (Error) {
@@ -558,6 +920,7 @@ final class ProjectIndexer
         $collectedClasses = [];
         /** @var list<MethodInfo> $collectedMethods */
         $collectedMethods = [];
+        $proxyFacts = [];
         $finder = new NodeFinder();
         foreach ($this->namespaceBlocks($stmts) as [$namespace, $blockStmts, $aliases]) {
         foreach ($finder->findInstanceOf($blockStmts, Stmt\ClassLike::class) as $classNode) {
@@ -568,6 +931,10 @@ final class ProjectIndexer
             $className = $this->namespacedName($classNode, $namespace);
             if ($className === null) {
                 continue;
+            }
+
+            if (!$vendor && $classNode instanceof Stmt\Class_ && ($facts = ProxyCallSites::inspect($classNode, $className, $finder)) !== null) {
+                $proxyFacts[] = $facts;
             }
 
             $parent = $classNode instanceof Stmt\Class_ && $classNode->extends instanceof Name
@@ -643,6 +1010,10 @@ final class ProjectIndexer
             $index->addMethod($functionInfo);
             $collectedMethods[] = $functionInfo;
         }
+        }
+
+        if (!$vendor) {
+            $index->proxyFacts[$file] = ProxyCallSites::compact($proxyFacts);
         }
 
         return ['classes' => $collectedClasses, 'methods' => $collectedMethods];

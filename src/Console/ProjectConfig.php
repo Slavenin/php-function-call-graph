@@ -21,6 +21,7 @@ final readonly class ProjectConfig
         'show_infra' => 'bool',
         'diagnose' => 'bool',
         'include_tests' => 'bool',
+        'workers' => 'int',
         'cache' => 'bool',
         'cache_dir' => 'path',
         'trace' => 'paths',
@@ -32,6 +33,8 @@ final readonly class ProjectConfig
         'progress' => 'bool',
     ];
 
+    private const WATCH_DEFAULTS = ['enabled' => false, 'interval' => 5, 'branches' => true, 'local_changes' => false];
+
     /**
      * @param list<string> $files
      * @param array<string, mixed> $tests
@@ -41,6 +44,7 @@ final readonly class ProjectConfig
         public array $tests = [],
         public bool $explicit = false,
         public ?string $method = null,
+        public array $watch = self::WATCH_DEFAULTS,
     ) {
     }
 
@@ -56,7 +60,7 @@ final readonly class ProjectConfig
             return new self();
         }
 
-        $path = $explicit ?? rtrim($input->getOption('project') ?? getcwd(), '/\\') . '/call-graph.yaml';
+        $path = self::configPath($input);
 
         if ($explicit === null && !file_exists($path)) {
             $path = dirname($path) . '/call-graph.local.yaml';
@@ -88,8 +92,13 @@ final readonly class ProjectConfig
             && (strtolower($commandFormat) === 'sqlite') !== (strtolower($yamlFormat) === 'sqlite');
         $commandApps = $input->getOption('app-container') !== [];
         $commandContainer = $input->getOption('container') !== null;
+        $watch = self::watchSettings(array_key_exists('watch', $data) ? $data['watch'] : false);
 
         foreach ($data as $key => $value) {
+            if ($key === 'watch') {
+                continue;
+            }
+
             if ($key === 'method') {
                 self::validate($key, $value, 'string');
 
@@ -138,7 +147,51 @@ final readonly class ProjectConfig
 
         $input->setOption('project', $input->getOption('project') ?? $directory);
 
-        return new self($files, $data['tests'] ?? [], $explicit !== null, $data['method'] ?? null);
+        return new self($files, $data['tests'] ?? [], $explicit !== null, $data['method'] ?? null, $watch);
+    }
+
+    /** @return array{enabled: bool, interval: int, branches: bool, local_changes: bool} */
+    private static function watchSettings(mixed $value): array
+    {
+        if (is_bool($value)) {
+            return ['enabled' => $value] + self::WATCH_DEFAULTS;
+        }
+
+        self::validate('watch', $value, 'map');
+
+        foreach ($value as $key => $setting) {
+            if (!array_key_exists($key, self::WATCH_DEFAULTS)) {
+                throw new \RuntimeException('Unknown watch setting: ' . $key);
+            }
+
+            self::validate('watch.' . $key, $setting, $key === 'interval' ? 'int' : 'bool');
+        }
+
+        return $value + ['enabled' => true] + self::WATCH_DEFAULTS;
+    }
+
+    /** @return list<string> */
+    public static function watchPaths(InputInterface $input): array
+    {
+        if ($input->getOption('no-config')) {
+            return [];
+        }
+
+        $path = self::configPath($input);
+        $resolved = realpath($path) ?: $path;
+        $paths = [$path, $resolved];
+        foreach ([$path, $resolved] as $file) {
+            if (!str_ends_with(pathinfo($file, PATHINFO_FILENAME), '.local')) {
+                $paths[] = dirname($file) . '/' . pathinfo($file, PATHINFO_FILENAME) . '.local.yaml';
+            }
+        }
+
+        return array_values(array_unique($paths));
+    }
+
+    private static function configPath(InputInterface $input): string
+    {
+        return $input->getOption('config') ?? rtrim($input->getOption('project') ?? getcwd(), '/\\') . '/call-graph.yaml';
     }
 
     /** @return array<string, mixed> */

@@ -1,7 +1,11 @@
 format: sqlite
 out: var/graph/graph.sqlite
 vendor_depth: 1
+workers: 1
 progress: false
+watch: false
+# To customize watch mode, replace the boolean with a mapping.
+# watch: {enabled: true, interval: 5, branches: true, local_changes: false}
 
 # project: ../application
 # app_containers:
