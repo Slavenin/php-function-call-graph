@@ -172,8 +172,11 @@ to zoom. Search by method, route or queue name, select a node to inspect it, and
 use **Соседи** to expand the selection. **Весь срез** shows the entire exported slice.
 Use **К началу** to return to the original target.
 
-Composer dependencies have a 📦 prefix. Uncheck **Показать vendor** to hide their
-nodes and edges. The original target stays visible.
+The 3D view renders up to 30 FPS during interaction and pauses after 200 ms of
+inactivity. Switching to another browser tab pauses it immediately.
+
+Composer dependencies are hidden by default. Check **Показать vendor** to show
+their nodes (📦) and edges. The original target stays visible.
 
 An async transition appears as two arrows with an orange route node between the
 sender and handler. The node details list the logical route and physical queue
@@ -510,13 +513,19 @@ Keep the same project root path across rebuilds, since snapshots store resolved
 source paths. Refresh or remove obsolete snapshots when the source or test
 environment changes.
 
-Open [the explorer](http://127.0.0.1:8094/) and select a target method. Thick, bright
-lines show routes from entry points, including alternatives within the depth limit.
+Open [the explorer](http://127.0.0.1:8094/) and select a target method under **Поиск**.
+Selecting a method closes the search panel. **Поиск** and **Детали графа** open one
+panel at a time. If a recently added method is missing, rebuild the index with
+`pcg --no-run` and reload the graph.
+
+Thick, bright lines show routes from entry points, including alternatives within the depth limit.
 Throughout the graph, blue-grey lines indicate static calls, green indicates calls
 confirmed by tests, purple indicates calls seen only in tests, and orange marks
 queue transitions. With several application contexts,
 choose the one to browse. The browser address restores the target, application,
 depth, and vendor filter.
+When PhpStorm opens a method available in exactly one application, the explorer
+uses that application's entry points.
 
 By default, callers appear to the left of the target and outgoing calls to its
 right. Open **Детали графа** to adjust branch spacing or switch

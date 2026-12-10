@@ -27,3 +27,11 @@ assert.equal(positions.get('caller').fx, origin - 75);
 assert.equal(positions.get('queue').fx, origin + 75);
 assert.equal(positions.get('handler').fx, origin + 150);
 assert.equal(positions.get('leaf').fx, origin + 75);
+
+vm.runInNewContext(template.slice(template.indexOf('function verticalFov('), template.indexOf('function renderGraph(')), context);
+assert.equal(context.verticalFov(0.5, 50), 50);
+for (const aspect of [1, 1810 / 546, 1600 / 349]) {
+  const vertical = context.verticalFov(aspect, 50);
+  const horizontal = 2 * Math.atan(aspect * Math.tan(vertical * Math.PI / 360));
+  assert.ok(Math.abs(horizontal * 180 / Math.PI - 40) < 1e-8);
+}

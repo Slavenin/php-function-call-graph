@@ -44,6 +44,21 @@ final class GraphReader
         return $this->db->query("SELECT app FROM apps WHERE app <> '' ORDER BY app")->fetchAll(PDO::FETCH_COLUMN);
     }
 
+    public function uniqueAppForMethod(int $id): ?string
+    {
+        $stmt = $this->db->prepare(<<<'SQL'
+            SELECT a.app FROM apps a
+            WHERE a.app <> ''
+              AND EXISTS (SELECT 1 FROM methods m WHERE m.id = :method)
+              AND NOT EXISTS (SELECT 1 FROM unavailable u WHERE u.app = a.app AND u.method = :method)
+            LIMIT 2
+            SQL);
+        $stmt->execute(['method' => $id]);
+        $apps = $stmt->fetchAll(PDO::FETCH_COLUMN);
+
+        return count($apps) === 1 ? $apps[0] : null;
+    }
+
     public function assertTargetName(int $target, string $name): void
     {
         if ($this->method($target)['name'] !== $name) {

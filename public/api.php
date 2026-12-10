@@ -73,7 +73,19 @@ try {
     }
 
     if ($action === 'search') {
-        json(['methods' => $reader->search(parameter('q'))]);
+        $q = parameter('q');
+        $result = ['methods' => $reader->search($q)];
+
+        if ($app === '' && parameter('suggestApp') === '1') {
+            foreach ($result['methods'] as $method) {
+                if ($method['name'] === $q) {
+                    $result['suggestedApp'] = $reader->uniqueAppForMethod((int) $method['id']);
+                    break;
+                }
+            }
+        }
+
+        json($result);
         return;
     }
 

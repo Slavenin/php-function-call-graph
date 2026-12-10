@@ -93,6 +93,9 @@ SQL);
         'Disabling vendor changes both search and traversal.');
 
     $shared = new GraphReader($file);
+    expect($shared->uniqueAppForMethod(4) === 'beta', 'A method available in exactly one app selects that app.');
+    expect($shared->uniqueAppForMethod(3) === null, 'A method shared by several apps has no unique app.');
+    expect($shared->uniqueAppForMethod(100) === null, 'A method missing from the index has no app.');
     expect($shared->path(1, 3, 20)['slice']->edges[0]->kind === 'call', 'The shared view retains the inferred static call.');
     expect((new GraphReader($file, 'beta'))->path(4, 2, 20)['slice']->edges[0]->route === 'beta-publish',
         'Switching apps selects its own queue.');
@@ -141,6 +144,9 @@ SQL);
     $withoutEntries = $reader->overview(12, 0);
     expect($withoutEntries['entries'] === [] && $withoutEntries['highlighted'] === [] && count($withoutEntries['slice']->nodes) === 1,
         'A target without visible entries still has an overview.');
+
+    $db->exec('DELETE FROM apps');
+    expect($shared->uniqueAppForMethod(4) === null, 'A project without app contexts keeps the general graph.');
 
     echo "Web graph checks passed.\n";
 } finally {

@@ -108,7 +108,7 @@ hr { border: 0; border-top: 1px solid #30445a; margin: 13px 0; }
       <label style="--color:#c6a9ff"><input type="checkbox" value="runtime" checked>Только в тестах</label>
       <label style="--color:#fb923c"><input type="checkbox" value="async" checked>Асинхронные</label>
     </fieldset>
-    <label id="vendorFilter" hidden><input id="vendor" type="checkbox" checked> Показать vendor</label>
+    <label id="vendorFilter" hidden><input id="vendor" type="checkbox"> Показать vendor</label>
     <hr>
     <h2 id="title"></h2>
     <small id="meta"></small>
@@ -149,9 +149,12 @@ const evidenceNames = { static: "Статическая связь", confirmed: 
 const short = id => id.split("\\").at(-1);
 
 function showDetails(open) {
-  $("app").classList.toggle("showDetails", open);
+  const classes = $("app").classList;
+  if (classes.contains("showDetails") === open) return;
+  classes.toggle("showDetails", open);
   $("panelToggle").setAttribute("aria-expanded", String(open));
   $("panelToggle").textContent = open ? "Скрыть детали" : "Детали графа";
+  document.dispatchEvent(new CustomEvent("graph-details", { detail: open }));
 }
 
 $("panelToggle").onclick = () => showDetails(!$("app").classList.contains("showDetails"));
@@ -413,8 +416,95 @@ function linkDetails(link) {
   return [overview, ...link.sites.map(edge => edge.from + " → " + edge.to + " · " + siteDetails(edge))].join("\n");
 }
 
-function renderGraph(allNodes) {
-  let model = allNodes;
+// Three.js uses a vertical FOV. Limit the horizontal angle in wide IDE panes.
+function verticalFov(aspect, defaultFov) {
+  const halfAngle = Math.PI / 360;
+  return Math.min(defaultFov, Math.atan(Math.tan(40 * halfAngle) / aspect) / halfAngle);
+}
+
+function sourceNavigation() {
+  try {
+    return typeof window.parent.pcgOpenSource === "function" ? window.parent.pcgOpenSource : null;
+  } catch {
+    return null;
+  }
+}
+
+function nodeClicks(select, source = sourceNavigation) {
+  let pending = null;
+  return node => {
+    const openSource = node.kind === "method" && node.file ? source() : null;
+    if (pending) {
+      clearTimeout(pending.timer);
+      const previous = pending.node;
+      pending = null;
+      if (openSource && previous.id === node.id) {
+        openSource(node.file, node.line, node.id);
+        return;
+      }
+    }
+    if (!openSource) {
+      select(node);
+      return;
+    }
+    // Opening details can resize the canvas before a second click hits the node.
+    const timer = setTimeout(() => {
+      pending = null;
+      select(node);
+    }, 350);
+    pending = { node, timer };
+  };
+}
+
+function renderOnDemand(render) {
+  const frameInterval = 1000 / 30;
+  const idleDelay = 200;
+  let nextFrameAt = performance.now() + frameInterval;
+  let activeUntil = 0;
+  let timer = null;
+
+  function scheduleFrame() {
+    timer = setTimeout(drawFrame, Math.max(0, Math.ceil(nextFrameAt - performance.now())));
+  }
+
+  function drawFrame() {
+    const now = performance.now();
+    if (document.hidden) {
+      timer = null;
+      return;
+    }
+    if (now < nextFrameAt) {
+      scheduleFrame();
+      return;
+    }
+    nextFrameAt = now + frameInterval;
+    try {
+      render();
+    } finally {
+      if (nextFrameAt < activeUntil && !document.hidden) scheduleFrame();
+      else timer = null;
+    }
+  }
+
+  function wake() {
+    if (document.hidden) return;
+    activeUntil = performance.now() + idleDelay;
+    if (timer === null) scheduleFrame();
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      clearTimeout(timer);
+      timer = null;
+    } else {
+      wake();
+    }
+  });
+
+  return wake;
+}
+
+function renderGraph(model) {
   let selected = data.target;
   let full = mode !== "slice";
   let history = [];
@@ -424,7 +514,7 @@ function renderGraph(allNodes) {
   let display = [];
   let displayById;
   let view;
-  let frame = 0;
+  let labelsDirty = true;
   let fitDistance = 0;
 
   const graph = new ForceGraph3D($("graph"), { controlType: "orbit" })
@@ -443,10 +533,10 @@ function renderGraph(allNodes) {
     .linkDirectionalArrowRelPos(0.73)
     .linkCurvature("curvature")
     .linkLabel(() => "")
-    .onNodeClick(node => {
+    .onNodeClick(nodeClicks(node => {
       go(node.id);
       if (isOverview) showDetails(true);
-    })
+    }))
     .onNodeHover(node => showTip(node))
     .onLinkHover(link => showTip(link))
     .onLinkClick(link => {
@@ -454,6 +544,21 @@ function renderGraph(allNodes) {
       if (mode !== "slice") showDetails(true);
     })
     .onEngineStop(() => { if (full) fitWholeGraph(); scheduleLabels(); });
+
+  graph.pauseAnimation();
+  const wakeRender = renderOnDemand(() => {
+    // Resuming draws one frame synchronously. Cancel the library's next frame.
+    graph.resumeAnimation().pauseAnimation();
+    if (labelsDirty) drawLabels();
+  });
+  for (const event of ["pointermove", "pointerdown", "pointerup", "pointerleave", "wheel"]) {
+    stage.addEventListener(event, wakeRender, { passive: true });
+  }
+  graph.controls().addEventListener("start", wakeRender);
+  graph.controls().addEventListener("end", wakeRender);
+
+  const defaultFov = graph.camera().fov;
+  const defaultTangent = Math.tan(defaultFov * Math.PI / 360);
 
   function positionTip() {
     if (tip.hidden) return;
@@ -550,11 +655,12 @@ function renderGraph(allNodes) {
   }
 
   function scheduleLabels() {
-    if (!frame) frame = requestAnimationFrame(drawLabels);
+    labelsDirty = true;
+    wakeRender();
   }
 
   function drawLabels() {
-    frame = 0;
+    labelsDirty = false;
     const root = $("labels");
     const boxes = [];
     const elements = document.createDocumentFragment();
@@ -668,9 +774,10 @@ function renderGraph(allNodes) {
       return;
     }
     graph.warmupTicks(full && !isPath ? 65 : 0).cooldownTicks(0).graphData({ nodes: display, links: view.links });
-    graph.cameraPosition({
-      x: 0, y: 0, z: full ? Math.max(540, Math.sqrt(display.length) * 53) : Math.max(520, 485 * stage.clientHeight / Math.max(stage.clientWidth, 1)),
-    }, { x: 0, y: 0, z: 0 }, 0);
+    const distance = full ? Math.max(540, Math.sqrt(display.length) * 53)
+      : Math.max(520, 485 * stage.clientHeight / Math.max(stage.clientWidth, 1));
+    const z = distance * defaultTangent / Math.tan(graph.camera().fov * Math.PI / 360);
+    graph.cameraPosition({ x: 0, y: 0, z }, { x: 0, y: 0, z: 0 }, 0);
     if (isPath && full) fitWholeGraph();
     scheduleLabels();
   }
@@ -678,6 +785,16 @@ function renderGraph(allNodes) {
   function resize() {
     if (stage.clientWidth < 1 || stage.clientHeight < 1) return;
     graph.width(stage.clientWidth).height(stage.clientHeight);
+    const camera = graph.camera();
+    const previous = Math.tan(camera.fov * Math.PI / 360);
+    camera.fov = verticalFov(stage.clientWidth / stage.clientHeight, defaultFov);
+    camera.updateProjectionMatrix();
+    if (!full && display.length) {
+      const controls = graph.controls();
+      const scale = previous / Math.tan(camera.fov * Math.PI / 360);
+      camera.position.sub(controls.target).multiplyScalar(scale).add(controls.target);
+      controls.update();
+    }
     if (full && display.length) fitWholeGraph();
     positionTip();
     scheduleLabels();
@@ -735,7 +852,7 @@ function renderGraph(allNodes) {
     $("all").title = "Показать путь целиком";
   }
   $("vendor").addEventListener("change", event => {
-    model = event.target.checked ? allNodes : createModel(data, false);
+    model = createModel(data, event.target.checked);
     draw();
     updateSearch();
   });
@@ -761,7 +878,7 @@ function renderGraph(allNodes) {
 }
 
 try {
-  const model = createModel(data);
+  const model = createModel(data, mode !== "slice" || $("vendor").checked);
   if (!model.nodes.has(data.target)) throw new Error("Метод не найден: " + data.target);
   if (typeof ForceGraph3D !== "function") throw new Error("Не загрузилась библиотека 3D-графа. Проверьте доступ к jsDelivr.");
   renderGraph(model);

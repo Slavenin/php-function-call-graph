@@ -5,6 +5,8 @@ const field = $("target");
 const results = $("target-results");
 const frame = $("frame");
 const stage = document.querySelector("main");
+const searchToggle = $("search-toggle");
+const detailsToggle = $("details-toggle");
 const short = name => name.split("\\").at(-1);
 const scope = () => ({ app: $("app").value, vendor: $("vendor").checked ? 1 : 0 });
 const kindLabels = { queue: "Очередь", command: "Команда", controller: "Контроллер", listener: "Событие", candidate: "Возможный вход" };
@@ -14,6 +16,24 @@ let searchController;
 let graphController;
 let searchRevision = 0;
 let graphRevision = 0;
+let panel = null;
+
+window.pcgInitLock = (locked, send) => {
+  const lock = $("lock-toggle");
+  const label = lock.querySelector("span");
+  const render = () => {
+    lock.setAttribute("aria-pressed", String(locked));
+    lock.title = locked ? "Продолжить слежение за курсором" : "Зафиксировать текущий граф";
+    label.textContent = locked ? "Закреплено" : "Закрепить";
+  };
+  lock.onclick = () => {
+    locked = !locked;
+    render();
+    send(locked);
+  };
+  render();
+  lock.hidden = false;
+};
 
 async function request(action, args = {}, signal) {
   const response = await fetch("api.php?" + new URLSearchParams({ action, ...args }), { signal });
@@ -26,6 +46,22 @@ async function request(action, args = {}, signal) {
 
 function status(message = "") {
   $("status").textContent = message;
+}
+
+function showPanel(next, syncFrame = true) {
+  panel = next;
+  const searchOpen = panel === "search";
+  const detailsOpen = panel === "details";
+  document.body.classList.toggle("search-open", searchOpen);
+  $("search-panel").hidden = !searchOpen;
+  searchToggle.setAttribute("aria-expanded", String(searchOpen));
+  detailsToggle.setAttribute("aria-expanded", String(detailsOpen));
+  if (syncFrame && !detailsToggle.disabled) frame.contentWindow.showDetails(detailsOpen);
+}
+
+function showError(message) {
+  showPanel("search");
+  status(message);
 }
 
 function updateScopeHint() {
@@ -49,6 +85,8 @@ function clearGraph() {
   ++graphRevision;
   graphController?.abort();
   frame.onload = null;
+  detailsToggle.disabled = true;
+  if (panel === "details") showPanel(null);
   frame.hidden = true;
   frame.removeAttribute("srcdoc");
   $("empty").hidden = false;
@@ -87,9 +125,14 @@ function showEntries(entries) {
 async function showGraph() {
   clearGraph();
   status();
-  if (target === null || !$("depth").reportValidity()) return;
+  if (target === null) return;
+  if (!$("depth").validity.valid) {
+    showPanel("search");
+    $("depth").reportValidity();
+    return;
+  }
   if (target.vendor && !$("vendor").checked) {
-    status("Целевой метод находится в скрытом vendor.");
+    showError("Целевой метод находится в скрытом vendor.");
     return;
   }
   const current = graphRevision;
@@ -113,9 +156,19 @@ async function showGraph() {
       if (!overview) {
         frame.hidden = true;
         $("empty").hidden = false;
-        status("Не удалось открыть 3D-граф.");
+        showError("Не удалось открыть 3D-граф.");
         return;
       }
+      const graphDocument = frame.contentDocument;
+      const innerToggle = graphDocument.getElementById("panelToggle");
+      innerToggle.hidden = true;
+      detailsToggle.disabled = false;
+      graphDocument.addEventListener("graph-details", event => {
+        if (graphRevision !== current) return;
+        if (event.detail) showPanel("details", false);
+        else if (panel === "details") showPanel(null, false);
+      });
+      if (innerToggle.getAttribute("aria-expanded") === "true") showPanel("details", false);
       $("legend").hidden = false;
       showEntries(overview.entries);
       if (document.activeElement === document.body) frame.focus({ preventScroll: true });
@@ -129,19 +182,20 @@ async function showGraph() {
     if (graphRevision !== current || error.name === "AbortError") return;
     setLoading(stage, "graph-loading", false);
     $("empty").hidden = false;
-    status(error.message);
+    showError(error.message);
   }
 }
 
 function selectMethod(method) {
   cancelSearch();
+  showPanel(null);
   target = method;
   field.value = short(method.name);
   field.title = method.name;
   showGraph();
 }
 
-function search(q, selectExact = false) {
+function search(q, selectExact = false, suggestApp = false) {
   cancelSearch();
   status();
   if (!q) return;
@@ -152,12 +206,20 @@ function search(q, selectExact = false) {
 
   searchTimer = setTimeout(async () => {
     try {
-      const response = await request("search", { ...scope(), q }, signal);
-      const { methods } = await response.json();
+      const args = { ...scope(), q };
+      if (suggestApp) args.suggestApp = 1;
+      const response = await request("search", args, signal);
+      const { methods, suggestedApp } = await response.json();
       if (searchRevision !== current) return;
       if (selectExact) {
         const method = methods.find(item => item.name === q);
-        if (!method) throw new Error("Метод из ссылки отсутствует в выбранном графе.");
+        if (!method) {
+          throw new Error("Метод «" + q + "» не найден в выбранном графе. Проверьте приложение и фильтр vendor. Если метод добавлен недавно, обновите индекс и перезагрузите граф.");
+        }
+        if (suggestApp && suggestedApp && Array.from($("app").options).some(option => option.value === suggestedApp)) {
+          $("app").value = suggestedApp;
+          updateScopeHint();
+        }
         selectMethod(method);
         return;
       }
@@ -174,12 +236,18 @@ function search(q, selectExact = false) {
       }
       if (!methods.length) results.textContent = "Совпадений нет.";
     } catch (error) {
-      if (searchRevision === current && error.name !== "AbortError") status(error.message);
+      if (searchRevision === current && error.name !== "AbortError") showError(error.message);
     } finally {
       if (searchRevision === current) setLoading(results, "search-loading", false);
     }
   }, selectExact ? 0 : 180);
 }
+
+searchToggle.addEventListener("click", () => {
+  showPanel(panel === "search" ? null : "search");
+  if (panel === "search") field.focus();
+});
+detailsToggle.addEventListener("click", () => showPanel(panel === "details" ? null : "details"));
 
 field.addEventListener("input", () => {
   target = null;
@@ -208,25 +276,26 @@ $("depth").addEventListener("change", () => {
 });
 
 async function init() {
+  const link = new URLSearchParams(location.search);
+  const q = link.get("target");
+  field.value = q ?? "";
+  if (!q) showPanel("search");
   try {
     const response = await request("apps");
     const { apps } = await response.json();
     for (const app of apps) $("app").add(new Option(app, app));
     $("app-scope").hidden = apps.length === 0;
-    const link = new URLSearchParams(location.search);
     const app = link.get("app");
     if (app && !apps.includes(app)) throw new Error("Приложение отсутствует в индексе.");
     $("app").value = app ?? apps[0] ?? "";
     updateScopeHint();
-    $("vendor").checked = link.get("vendor") !== "0";
+    $("vendor").checked = link.get("vendor") === "1";
     if (link.has("depth")) $("depth").value = link.get("depth");
-    const q = link.get("target");
-    if (q) {
-      field.value = q;
-      search(q, true);
-    }
+    // The PhpStorm plugin sends an empty app and omits the explorer's filters.
+    const suggestApp = app === "" && !link.has("vendor") && !link.has("depth");
+    if (q) search(q, true, suggestApp);
   } catch (error) {
-    status(error.message);
+    showError(error.message);
   } finally {
     $("app").disabled = false;
     field.disabled = false;
