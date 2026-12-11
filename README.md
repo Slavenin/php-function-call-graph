@@ -7,6 +7,9 @@ one method's callers and callees as HTML, DOT or JSON. PHPStan infers object
 types. For Symfony projects, a compiled container helps resolve interfaces
 to their implementations.
 
+In PhpStorm, place the caret in a PHP method and choose **Show in PHP Call Graph**
+to open its graph below the editor. [Build and install the PhpStorm plugin](phpstorm-plugin/README.md#install).
+
 ## Quick start with Docker
 
 Build the CLI image from the repository root. It includes `fdfind` (Debian's
