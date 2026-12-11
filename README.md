@@ -2,20 +2,20 @@
 
 *[Русская версия](README.ru.md)*
 
-Build a SQLite index to search a whole PHP project in the 3D browser, or export
-one method's callers and callees as HTML, DOT or JSON. PHPStan infers object
-types. For Symfony projects, a compiled container helps resolve interfaces
-to their implementations.
+PHP Call Graph builds a SQLite index of calls across a PHP project. The browser
+uses the index to search for methods and display their callers and callees in 3D.
+Single-method exports are available in HTML, DOT and JSON. PHPStan infers object
+types. In Symfony projects, the compiled container helps resolve interfaces to implementations.
 
-In PhpStorm, place the caret in a PHP method and choose **Show in PHP Call Graph**
-to open its graph below the editor. [Build and install the PhpStorm plugin](phpstorm-plugin/README.md#install).
+In PhpStorm, **Show in PHP Call Graph** in the editor context menu opens the graph
+below the editor for the method at the caret. [PhpStorm plugin installation](phpstorm-plugin/README.md#install).
 
 ## Quick start with Docker
 
-Build the CLI image from the repository root. It includes `fdfind` (Debian's
-`fd-find` package) for finding PHP files and Symfony config directories in one
-pass. Rebuild the image when upgrading. The sample installs PHP dependencies,
-checks syntax, records a live Xdebug trace and prints a graph as JSON.
+The following commands build the CLI image from the repository root and run the
+sample. The image includes `fdfind` (Debian's `fd-find` package) to find PHP files
+and Symfony configuration directories in one pass. Upgrades require an image rebuild.
+The sample installs PHP dependencies, checks syntax, records an Xdebug trace and prints the graph as JSON.
 
 ```bash
 docker compose build php
@@ -24,9 +24,10 @@ docker compose run --rm --user "$(id -u):$(id -g)" \
   -e PHP_CALL_GRAPH_CACHE_DIR=/app/var/cache -e COMPOSER_CACHE_DIR=/tmp/composer php
 ```
 
-Create `call-graph.local.yaml` in the tool's root directory. Git ignores it.
-The container sees the tool at `/app` and your code at `/project`. For Symfony,
-uncomment the last two lines and point them at your compiled XML.
+Local settings belong in `call-graph.local.yaml` in the tool's root directory.
+Git ignores this file. Inside the container, the tool is at `/app` and the
+project is at `/project`. The commented `app_containers` example shows where
+to specify a compiled Symfony container XML file.
 
 ```yaml
 project: /project
@@ -37,8 +38,9 @@ vendor_depth: 1
 #   app: /project/var/cache/dev/App_KernelDevDebugContainer.xml
 ```
 
-Set the absolute host path to your project. The `pcg` function lasts for this
-shell session. To try the sample, set `PROJECT="$PWD/tests/fixtures/simple"`.
+`PROJECT` is the absolute path to the project on the host. For the sample
+project, its value is `PROJECT="$PWD/tests/fixtures/simple"`. The `pcg`
+function is available in the current shell session.
 
 ```bash
 PROJECT=/path/to/project
@@ -51,46 +53,47 @@ pcg --no-run
 docker compose up -d --build web
 ```
 
-Open the [graph](http://127.0.0.1:8094/) and search by class or method.
-Try `OrderService::checkout` in the sample. After code changes, run
-`pcg --no-run` again and refresh the page. It reuses existing test snapshots.
-Run `docker compose down` to stop the services and keep the index on disk.
+The [web explorer](http://127.0.0.1:8094/) supports searches by class or method
+name. The sample project includes `OrderService::checkout`. After a code change,
+`pcg --no-run` updates the index using existing test snapshots. Reloading the
+page shows the updated graph. `docker compose down` stops the services and keeps the index on disk.
 
 ### Confirm calls with tests
 
-The `php` image includes Xdebug with tracing off by default. For a trusted
-project with PHPUnit installed and its test environment configured, run
+The `php` image includes Xdebug with tracing off by default. This example assumes
+a trusted project with PHPUnit installed and its test environment configured.
 
 ```bash
 pcg --run -- php vendor/bin/phpunit --do-not-cache-result
 ```
 
 `--run` enables tracing for the test command and updates the index.
-Omit `--` and the command to run `php vendor/bin/phpunit`. Configure custom
-commands and parallel runs in [test suites](#test-suites-in-yaml).
+With no command after `--`, the default is `php vendor/bin/phpunit`.
+[Test suites](#test-suites-in-yaml) support custom commands and parallel runs.
 
-The project mount is read-only. Mount writable cache or log directories
-separately if needed. The CLI image does not provision your database or services.
-If tests need extra PHP extensions or a separate environment, run them there
-and [import the traces](#confirming-calls-with-tests). For `No Xdebug traces`,
-check `php --ri xdebug` in the environment that actually runs the tests.
+The project mount is read-only. Tests that write cache files or logs require separate
+writable mounts. The project database and services require separate setup. Tests that
+depend on extra PHP extensions or a separate environment can run there, followed by
+a [trace import](#confirming-calls-with-tests). For the error `No Xdebug traces`,
+`php --ri xdebug` reports the Xdebug configuration when run in the test environment.
 
 ### Export one method
 
-Use the `pcg` function from the quick start.
+This example uses the `pcg` function from the Docker quick start.
 
 ```bash
 PROJECT="$PWD/tests/fixtures/simple" pcg 'App\Service\OrderService::checkout' \
   --project=/project --format=3d --out=call-graph.html --depth=8
 ```
 
-Open `call-graph.html` in a browser. For your own code, supply the project root
-and a fully qualified `Namespace\ClassName::method` or `funcName()`. Lookup is case-insensitive.
+The output file, `call-graph.html`, opens in a browser. For other projects the
+inputs are the project root and a fully qualified `Namespace\ClassName::method`
+or `funcName()`. Lookup is case-insensitive.
 
 ## YAML configuration
 
-Put a `call-graph.yaml` in the project directory or select a file with
-`--config FILE`. See [call-graph.yaml.dist](call-graph.yaml.dist).
+The default configuration file is `call-graph.yaml` in the project directory.
+The `--config FILE` option selects another file. [Sample configuration](call-graph.yaml.dist).
 
 ```yaml
 format: sqlite
@@ -101,18 +104,18 @@ app_containers:
 ```
 
 `pcg --config /project/call-graph.yaml` uses these settings.
-Append flags such as `--out=other.sqlite` or `--no-include-vendor` to override
-them. The CLI looks for the default config in `--project` or the current
+CLI flags such as `--out=other.sqlite` and `--no-include-vendor` take precedence.
+The CLI looks for the default configuration in `--project` or the current
 directory. This repository ignores `call-graph.local.yaml` in Git. The local
 file works on its own and overrides `call-graph.yaml` when both files exist.
-For a custom filename such as `example.yaml`, use `example.local.yaml`.
+For a custom filename such as `example.yaml`, the local filename is `example.local.yaml`.
 Mappings merge by key, and lists are replaced. An empty list clears an inherited list.
 `--no-config` uses CLI flags and defaults.
 
 YAML keys follow the long options below, using underscores.
 `app_containers` maps application names to XML paths, `trace` is a list of
-files, and `cache` and `progress` take booleans. Set the target with
-`method` and test settings under `tests`. YAML paths are relative to the
+files, and `cache` and `progress` take booleans. The `method` key sets the target
+and `tests` contains the test settings. YAML paths are relative to the
 config directory. If `project` is omitted, the config directory is the project
 root. CLI paths keep their usual meaning. `trace_root` is the project path
 recorded in a trace from another filesystem.
@@ -121,45 +124,45 @@ recorded in a trace from another filesystem.
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `--config`, `-c` | `call-graph.yaml` if present | Load project settings from YAML. |
-| `--no-config` | off | Ignore project YAML. |
+| `--config`, `-c` | `call-graph.yaml` if present | Loads project settings from YAML. |
+| `--no-config` | off | Ignores project YAML. |
 | `--project`, `-p` | current dir | Project root to analyze. |
 | `--out`, `-o` | `call-graph.html` or `graph.sqlite` | Output file path. |
 | `--format`, `-f` | `3d` | `3d`, `html` (2D), `dot`, `json`, or `sqlite`. |
 | `--depth`, `-d` | `8` | Max BFS radius in each direction from the target. |
-| `--include-vendor` | off | Include methods from referenced Composer dependencies. |
+| `--include-vendor` | off | Includes methods from referenced Composer dependencies. |
 | `--vendor-depth=N` | `1` | Max consecutive vendor nodes on a path. Implies `--include-vendor`. |
-| `--vendor-dir=DIR` | auto | Use one Composer installation for dependency lookups. Paths are absolute or relative to `--project`. Implies `--include-vendor`. |
-| `--show-infra` | off | Traverse project methods in Symfony, Doctrine, Psr and PHPUnit namespaces. |
-| `--include-tests` | off | Include PHP files and service configs under test directories. |
-| `--workers=N` | `1` | Run PHPStan analysis with up to N processes (1–16). |
-| `--diagnose` | off | Print index + target stats and, on a miss, similar method ids. |
-| `--no-cache` | off | Build without reading or writing the analysis caches. |
+| `--vendor-dir=DIR` | auto | Selects one Composer installation for dependency lookups. Paths are absolute or relative to `--project`. Implies `--include-vendor`. |
+| `--show-infra` | off | Traverses project methods in Symfony, Doctrine, Psr and PHPUnit namespaces. |
+| `--include-tests` | off | Includes PHP files and service configs under test directories. |
+| `--workers=N` | `1` | Runs PHPStan analysis with up to N processes (1–16). |
+| `--diagnose` | off | Reports statistics for the index and target. Lists similar method IDs if the target is missing. |
+| `--no-cache` | off | Builds without reading or writing the analysis caches. |
 | `--cache-dir` | temp dir | Directory for persistent analysis caches. |
-| `--run` | off | Run `php vendor/bin/phpunit` or use the command and arguments after `--`. |
-| `--trace=FILE` | none | Import an Xdebug computerized trace (`.xt` or `.xt.gz`) or saved evidence. Repeat for multiple files. |
+| `--run` | off | Runs `php vendor/bin/phpunit` or the command and arguments after `--`. |
+| `--trace=FILE` | none | Imports an Xdebug computerized trace (`.xt` or `.xt.gz`) or saved evidence. Accepts multiple occurrences. |
 | `--trace-root=DIR` | none | Project root recorded in a trace from another filesystem, such as a Docker mount. |
-| `--save-evidence=FILE` | none | Save the aggregated observations from `--run` or `--trace` for later import. |
-| `--container=FILE` | auto | Load services and async routes from one compiled Symfony container XML. |
-| `--app-container=NAME=FILE` | none | Add a separate application context from Symfony XML to the SQLite index. Repeat for multiple apps. |
-| `--async-map=FILE` | none | Import async transitions from a JSON file. |
-| `--watch` | off | Keep the SQLite index updated as project inputs change. Use `--no-watch` to override the YAML setting. |
-| `--no-progress` | off | Disable progress bars. |
+| `--save-evidence=FILE` | none | Saves the aggregated observations from `--run` or `--trace` for later import. |
+| `--container=FILE` | auto | Loads services and async routes from one compiled Symfony container XML. |
+| `--app-container=NAME=FILE` | none | Adds a separate application context from Symfony XML to the SQLite index. Accepts multiple occurrences. |
+| `--async-map=FILE` | none | Imports async transitions from a JSON file. |
+| `--watch` | off | Updates the SQLite index when project inputs change. `--no-watch` overrides the YAML setting. |
+| `--no-progress` | off | Disables progress bars. |
 
 ## Output formats
 
 - **`3d`** — the default interactive WebGL view. It loads 3d-force-graph from jsDelivr.
 - **`html`** — the 2D view. It loads Cytoscape.js and Dagre from jsDelivr.
-- **`dot`** — Graphviz DOT; pipe to `dot -Tsvg` etc.
+- **`dot`** — Graphviz DOT output, suitable for conversion to SVG with `dot -Tsvg`.
 - **`json`** — the raw graph slice (`nodes` + `edges`), for tooling.
 - **`sqlite`** — the full project index with tables for methods, calls, and entry points. Requires PDO SQLite. The target method is optional.
 
 SQLite indexes all discovered methods. `--depth` applies to the other output formats.
-Pass `--app-container=NAME=FILE` for each application to load its entry points,
-async routes, and call overrides. XML paths can be relative to the current
+Each `--app-container=NAME=FILE` argument supplies one application's entry points,
+async routes and call overrides. XML paths can be relative to the current
 directory or `--project`. Class availability requires generated Composer maps
-and the XML inside the corresponding application's directory. Keep the index
-outside the web root.
+and the XML inside the corresponding application's directory. The index should
+reside outside the web root.
 
 The index reads command entries, explicit event listener methods, RabbitMQ
 consumers, and Messenger handlers from the compiled container. HTTP entry points
@@ -170,16 +173,16 @@ ambiguous bindings can leave gaps.
 
 ## Interactive 3D view
 
-The page starts with the target method and its neighbours. Drag to rotate and scroll
-to zoom. Search by method, route or queue name, select a node to inspect it, and
-use **Соседи** to expand the selection. **Весь срез** shows the entire exported slice.
-Use **К началу** to return to the original target.
+The page opens with the target method and its neighbours. Dragging rotates the graph,
+and the scroll wheel controls zoom. Search accepts a method, route or queue name.
+Selecting a node shows its details. **Соседи** expands the selection, **Весь срез**
+shows the entire exported slice, and **К началу** returns to the original target.
 
 The 3D view renders up to 30 FPS during interaction and pauses after 200 ms of
 inactivity. Switching to another browser tab pauses it immediately.
 
-Composer dependencies are hidden by default. Check **Показать vendor** to show
-their nodes (📦) and edges. The original target stays visible.
+Composer dependencies are hidden by default. **Показать vendor** displays their nodes
+(📦) and edges. The original target stays visible.
 
 An async transition appears as two arrows with an orange route node between the
 sender and handler. The node details list the logical route and physical queue
@@ -197,9 +200,9 @@ Reverse traversal uses calls found in analyzed files.
 Lookups use Composer's generated maps from the installation nearest to the
 caller's file. At vendor depth 1, byte-identical class files share nodes. If the
 sources differ, method IDs get an `@<sha256>` suffix and calls follow their
-installed version. Deeper analysis requires one installation per class. To
-resolve a conflict, choose an installation with `--vendor-dir` or run once per
-application with `--project`. An Xdebug observation with only a method name
+installed version. Deeper analysis requires one installation per class.
+`--vendor-dir` selects a specific installation. Separate runs with `--project`
+can also isolate applications. An Xdebug observation with only a method name
 cannot distinguish suffixed vendor versions. The 3D page includes the exported slice.
 
 ## Interactive 2D view
@@ -208,23 +211,23 @@ The page opens with the target method and its direct neighbours. Dagre arranges 
 from left to right. Slices above 200 visible nodes or 600 drawn edges use columns
 based on distance from the target.
 
-- Select a method to see its full name, file and line in the sidebar. Use the button
-  under its details to show or collapse its neighbours. The layout keeps the
-  selected method in place when the branch changes.
-- Search by class or method name and choose a result to reveal it. Use the namespace
-  menu or the focus checkbox to highlight part of the graph.
-- Use the edge filters to show calls by evidence or to isolate async transitions.
-  Async arrows and infrastructure node borders are dashed. Hover or click an arrow
-  to see call sites, recorded execution counts and queue routes.
-- Scroll to zoom, drag the canvas to pan, or drag an individual node. Use
-  **Вместить граф** to fit the visible graph and **К выбранному узлу** to centre
-  the selected method at a readable scale.
+- Selecting a method shows its full name, file and line in the sidebar. The button
+  below the details expands or collapses its neighbours. The selected node keeps
+  its position when the branch changes.
+- Search accepts a class or method name. Selecting a result reveals it in the graph.
+  The namespace menu and focus checkbox highlight part of the graph.
+- Edge filters select calls by evidence or isolate async transitions. Async arrows
+  and infrastructure node borders are dashed. Hovering over an arrow or clicking it
+  shows call sites, recorded execution counts and queue routes.
+- The scroll wheel controls zoom. Dragging the background pans the canvas, and
+  dragging a node moves it. **Вместить граф** fits all visible nodes. **К выбранному узлу**
+  centres the selected method at a readable scale.
 
 ## Confirming calls with tests
 
-Run tests in the project directory with Xdebug 3.3 or later. PHP Call Graph uses
-`vendor/bin/phpunit` by default. Put a custom command and its arguments after `--`.
-The command runs directly, so use your own script if you need shell pipelines.
+Tests run in the project directory and require Xdebug 3.3 or later. The default
+command is `php vendor/bin/phpunit`. A custom command and its arguments follow
+`--`. The CLI executes the command directly. Shell pipelines require a wrapper script.
 
 ```bash
 pcg 'App\Service\OrderService::checkout' \
@@ -235,10 +238,10 @@ pcg 'App\Service\AuditService::record' \
   --project=/project --format=3d --trace=var/graph/calls.pcg
 ```
 
-Test output goes to the terminal. If the command fails, PHP Call Graph returns the same
-exit code and writes no graph. For Docker or CI, you can run tests in their usual
-environment and import the files with `--trace`. Set `XDEBUG_MODE=trace` and use these
-Xdebug settings in PHP CLI.
+Test output goes to the terminal. If the command fails, PHP Call Graph returns its
+exit code and skips the graph write. Tests in Docker or CI can run in their usual
+environment, with `--trace` importing the resulting files. Recording these traces
+requires `XDEBUG_MODE=trace` and the following PHP CLI settings.
 
 ```ini
 xdebug.start_with_request=yes
@@ -248,9 +251,9 @@ xdebug.collect_return=0
 xdebug.collect_assignments=0
 ```
 
-For example, use `--trace=trace.xt.gz --trace-root=/app` when the test container
-mounted the project at `/app`. Use `--include-tests` to include calls from indexed
-test methods in the graph.
+For a project mounted at `/app` in the test container, the import options are
+`--trace=trace.xt.gz --trace-root=/app`. The `--include-tests` option includes
+calls from indexed test methods in the graph.
 
 | Evidence | Meaning |
 | --- | --- |
@@ -263,8 +266,8 @@ unconfirmed because of dynamic dispatch, environment differences, or untested co
 The graph aggregates call counts per edge and source location. `--run` removes its
 temporary traces after import. A large suite can still use substantial temporary disk
 space. `--save-evidence` keeps call observations across the project, including those
-outside the requested slice. Keep one snapshot per code revision and test environment
-and refresh it when either changes.
+outside the requested slice. Each code revision and test environment needs a
+separate snapshot. Changes to either require a new snapshot.
 
 ### Test suites in YAML
 
@@ -281,24 +284,24 @@ tests:
       timeout: 900
 ```
 
-Select a trusted file with `--config` to run its configured tests. With an
-automatically discovered config, pass `--run` to permit command execution.
+An explicit `--config` selection authorizes the test commands in a trusted file.
+An automatically discovered configuration requires `--run` for command execution.
 `--no-run` builds the graph from existing data. The command after `--run --`
 replaces the configured test run.
 
 - `suites` maps names to test definitions. `discover` takes glob patterns for
   PHPUnit XML files relative to the project root. The built-in PHPUnit command
-  passes discovered XML with `-c`. Include `{config}` in a custom command.
+  passes discovered XML with `-c`. A custom command needs an explicit `{config}` argument.
 - `command`, `setup` and `teardown` take argument lists. Setup and teardown
   run once per batch. `env` maps environment variable names to strings.
   `working_dir` and `suites.<name>.directory` are relative to the project root.
   Each suite can override `command`, `env`, `timeout` and `trace_root`.
-- `parallel` defaults to 1 and allows up to 32 simultaneous suites. Make sure
-  shared test databases and queues support concurrent tests. `timeout` is in
+- `parallel` defaults to 1 and allows up to 32 simultaneous suites. Shared test
+  databases and queues must support the configured concurrency. `timeout` is in
   seconds, with 0 for no limit.
 - `changed_only` reuses successful snapshots when source, test and configuration
-  fingerprints match. Add inputs via `watch` globs relative to the project root
-  or via a suite's `watch` relative to its working directory. Changes to indexed
+  fingerprints match. A top-level `watch` adds globs relative to the project root.
+  A suite's `watch` is relative to its working directory. Changes to indexed
   project code can trigger all suites.
 - Named snapshots live in `<out>.evidence/suite-<name>.pcg`. By default, a failure
   preserves the previous SQLite index. With `partial: true`, the new index
@@ -307,15 +310,15 @@ replaces the configured test run.
 
 Docker commands or wrappers can use `{trace_dir}`, `{project_dir}`,
 `{suite_dir}` and `{config}`, where the last value is the discovered PHPUnit XML.
-PHP inside Docker must write to the mounted trace directory. When mounting
-`{trace_dir}` at its original absolute path, add it to `PHP_INI_SCAN_DIR` so PHP
-reads the generated `zz-call-graph.ini`. Pass `XDEBUG_MODE=trace` to the container
-and set `trace_root` to the container's project root. Use your setup and teardown
-commands to prepare and clean up databases or Docker services.
+PHP inside Docker must write to the mounted trace directory. When `{trace_dir}`
+is mounted at its original absolute path, `PHP_INI_SCAN_DIR` must include that
+path so PHP reads the generated `zz-call-graph.ini`. The container environment
+requires `XDEBUG_MODE=trace`, and `trace_root` must match the project root inside
+the container. Setup and teardown commands can prepare and clean up databases or Docker services.
 
 ## Async transitions
 
-Use `--container=FILE` to select the compiled Symfony container for the application
+`--container=FILE` selects the compiled Symfony container for the application
 and environment under analysis. For RemoteTransport's `.async` service wrappers
 with a `SimpleRouter`, the analyzer reads the service wiring and finds the handler
 and physical queue in `OldSoundConsumersCollection`. It recognizes the classes
@@ -327,10 +330,10 @@ pcg 'App\Service\OrderService::checkout' --project=/project --format=3d \
   --container=/project/var/cache/prod/App_KernelProdContainer.xml
 ```
 
-Pass `--async-map=FILE` to add routes manually, including routes from other queue
-systems. `from` and `to` are indexed methods. `route` is the logical route and
-`queue` is the optional physical queue name. You can omit `file` and `line` if the
-publish site is unknown. File paths can be relative to the project root.
+`--async-map=FILE` adds manually specified routes, including routes from other
+queue systems. `from` and `to` are indexed methods. `route` is the logical route,
+and `queue` is the optional physical queue name. `file` and `line` are optional when
+the publish site is unknown. File paths can be relative to the project root.
 
 ```json
 [
@@ -370,13 +373,13 @@ For a typed Symfony container, literal `$container->get('id')->method()` calls c
 this map when PHPStan cannot infer a class. Service IDs with conflicting definitions
 are ignored.
 
-Call resolution distinguishes dispatch kinds:
+Call resolution depends on the dispatch kind.
 
-- **Virtual instance calls** (`$obj->method()`) fan out to interface/parent implementors —
-  so a call on an interface links to every implementation.
-- **Non-polymorphic calls** (`new`, `static::`, `self::`, `parent::`) resolve to the single
-  concrete target and never fan out. This matters: without it, one `parent::__construct()`
-  in a shared abstract base would spray an edge to *every* sibling subclass.
+- **Virtual instance calls** (`$obj->method()`) link the call site to each applicable
+  implementation of the method on an interface or parent class.
+- **Non-polymorphic calls** (`new`, `static::`, `self::`, `parent::`) resolve to a
+  single target. For example, a `parent::__construct()` call in a shared abstract
+  base class links to the parent constructor.
 
 ### Incremental cache
 
@@ -401,12 +404,12 @@ container XML or its sibling `url_generating_routes.php` invalidates the
 affected entries. Composer autoload maps are read as data. Symfony bindings,
 queue transitions and entry points are resolved against the current index.
 
-Set the cache directory with `--cache-dir` or `cache_dir` in YAML. The fallback
+`--cache-dir` or `cache_dir` in YAML sets the cache directory. The fallback
 is `$PHP_CALL_GRAPH_CACHE_DIR`, then the system temporary directory. PHPStan
 stores its symbol index under `.pcg-phpstan/`, keyed by project root, PHP
-version and PHPStan version. To reuse it across Docker runs, mount the same
-cache directory and keep the project's container path stable. Use a trusted
-directory because the cache contains executable PHP files. With `--no-cache`,
+version and PHPStan version. Reuse across Docker runs requires the same cache
+mount and the same project path inside the container. The cache contains
+executable PHP files and requires a trusted directory. With `--no-cache`,
 PHPStan uses temporary storage inside the container and bypasses the
 persistent cache.
 
@@ -422,18 +425,18 @@ With vendor depth zero or one, the indexer also caches resolved call targets
 by source file and Composer installation. It reuses them while the PHPStan
 records, dispatch declarations and reached vendor methods still match.
 Changes to inheritance or method signatures can require resolving calls again
-even when PHPStan reuses its records. Use `--progress` to see reuse counts and
-how many files were read from the raw PHPStan cache.
+even when PHPStan reuses its records. `--progress` reports reuse counts and
+the number of files read from the raw PHPStan cache.
 
-Set `workers: 4` in YAML or pass `--workers=4` to speed up large PHPStan
-passes in the CLI container. Small batches run sequentially. More processes
+`workers: 4` in YAML or `--workers=4` runs large PHPStan batches with up to four
+processes in the CLI container. Small batches run sequentially. More processes
 increase peak memory use. The PHP memory limit applies to each process.
 
 ### Watch mode
 
-Run `pcg --watch` with `format: sqlite`, or set `watch: true` in the YAML file
-and run `pcg`. Use Ctrl-C to stop. After a rebuild, refresh the graph in
-the browser.
+Watch mode requires `format: sqlite`. It starts with `pcg --watch`, or with
+`pcg` when the YAML file sets `watch: true`. Ctrl-C stops the watcher. After a
+rebuild, reloading the browser page displays the updated graph.
 
 Bash starts a PHP process for the first build and after it detects a change.
 In a Git repository it checks HEAD every five seconds by default. It also
@@ -448,10 +451,10 @@ watch:
   local_changes: false
 ```
 
-Set `local_changes: true` to hash changed and untracked source and
-configuration files in Git. `branches: false` turns off rebuilds triggered by
-HEAD alone. PHP rereads YAML when it builds. Restart the watcher after changing
-what it watches or its polling settings.
+With `local_changes: true`, the watcher hashes changed and untracked source and
+configuration files in Git. `branches: false` disables rebuilds triggered by HEAD
+alone. PHP rereads YAML at build time. Changes to the watched paths or polling
+settings take effect when the watcher restarts.
 
 The worker analyzes the files found by its initial scan and reuses their
 content hashes for the cache. It scans and hashes the inputs again before
@@ -478,13 +481,13 @@ restores its original setting at the end of the command.
 
 Watch mode skips test commands and saved evidence under `<out>.evidence`.
 Only trace files explicitly selected through `--trace` or YAML `trace`
-are imported. Use `--no-watch` for a one-off test run.
+are imported. `--no-watch` allows a one-off test run.
 
 ## Development
 
-`tests/fixtures/` holds small projects to analyze. Run the PHP checks in the
-CLI container after the quick start. Docker supplies `fdfind` and Xdebug for
-the discovery and trace tests.
+`tests/fixtures/` contains sample projects for analysis. The PHP checks run in the
+CLI container built in the Docker quick start. The image includes `fdfind` and
+Xdebug for the discovery and trace tests.
 
 ```bash
 docker compose run --rm php sh -ec 'for file in tests/*.php; do php "$file"; done'
@@ -493,8 +496,9 @@ node tests/layout.cjs
 
 ## Browse the index
 
-Use `pcg` from the quick start to build the SQLite index, then start the explorer.
-Omit `--app-container` for projects without compiled Symfony containers.
+In this example, the `pcg` function from the quick start builds the SQLite index
+and Docker Compose starts the explorer. Projects without compiled Symfony containers
+can omit `--app-container`.
 
 ```bash
 mkdir -p var/graph
@@ -505,35 +509,35 @@ docker compose up -d --build web
 ```
 
 Each SQLite rebuild reads the `*.pcg` snapshots directly inside the output's
-`.evidence` directory, such as `var/graph/graph.sqlite.evidence/`. Keep one file
-per test suite. Import a trace and save it there by adding
+`.evidence` directory, such as `var/graph/graph.sqlite.evidence/`. Each suite uses
+a separate file. Adding
 `--trace=trace.xt.gz --save-evidence=var/graph/graph.sqlite.evidence/integration.pcg`
-to the SQLite command above. Reusing that name replaces the suite's previous
-counts. SQLite exports with `--run` save to `run.pcg` in the same directory
-by default. Use `--save-evidence` to name each suite when running several.
-To override the test command, use `--run -- php vendor/bin/phpunit`.
-Keep the same project root path across rebuilds, since snapshots store resolved
-source paths. Refresh or remove obsolete snapshots when the source or test
-environment changes.
+to the SQLite command imports the trace and saves the snapshot in that directory.
+Reusing the filename replaces the suite's previous counts. SQLite exports with `--run` save to `run.pcg` in the same directory
+by default. With several suites, `--save-evidence` gives each snapshot a separate
+filename. For a custom test command the syntax is `--run -- php vendor/bin/phpunit`.
+Snapshots contain resolved source paths, so rebuilds require the same project root
+path. Changes to the source or test environment require old snapshots to be
+replaced or removed.
 
-Open [the explorer](http://127.0.0.1:8094/) and select a target method under **Поиск**.
-Selecting a method closes the search panel. **Поиск** and **Детали графа** open one
-panel at a time. If a recently added method is missing, rebuild the index with
-`pcg --no-run` and reload the graph.
+The **Поиск** panel in the [explorer](http://127.0.0.1:8094/) selects the target
+method and closes after selection. **Поиск** and **Детали графа** open one panel
+at a time. If a recently added method is missing, `pcg --no-run` updates the
+index. Reloading the page displays the updated graph.
 
 Thick, bright lines show routes from entry points, including alternatives within the depth limit.
 Throughout the graph, blue-grey lines indicate static calls, green indicates calls
 confirmed by tests, purple indicates calls seen only in tests, and orange marks
-queue transitions. With several application contexts,
-choose the one to browse. The browser address restores the target, application,
+queue transitions. The application selector is available when the index contains
+multiple contexts. The browser address restores the target, application,
 depth, and vendor filter.
 When PhpStorm opens a method available in exactly one application, the explorer
 uses that application's entry points.
 
 By default, callers appear to the left of the target and outgoing calls to its
-right. Open **Детали графа** to adjust branch spacing or switch
-to the free layout. Arrow keys pan the graph on screen. Hold Shift to triple
-the step. After typing in a field, click the graph background to resume panning.
+right. **Детали графа** contains the branch spacing and layout controls, including
+the free layout. Arrow keys pan the graph. Shift triples the step. Clicking the
+background after typing in a field returns keyboard focus to the graph.
 
 Projects with neither registered applications nor entry points can show possible
 entries in purple. These methods have outgoing calls and no incoming calls in
@@ -542,16 +546,16 @@ the indexed graph. The label indicates an inference from graph structure.
 The PHP API searches method names in SQLite. Its internal NetworkX service
 loads the graph into memory for traversal and reloads it when the SQLite file
 is atomically replaced. Both services mount the index directory read-only. Only
-the web port is published on loopback. Set `PHP_CALL_GRAPH_DB_DIR` to use a
-different directory containing `graph.sqlite` or `PHP_CALL_GRAPH_WEB_IMAGE` to
-use a local PHP 8.2+ image with PDO SQLite. If NetworkX is unavailable, graph
-queries return HTTP 503. Set `PHP_CALL_GRAPH_ANALYSIS_URL=` and recreate
-`web` with `--no-deps` to run the PHP traversal for comparison.
+the web port is published on loopback. `PHP_CALL_GRAPH_DB_DIR` sets the directory
+containing `graph.sqlite`. `PHP_CALL_GRAPH_WEB_IMAGE` selects a local PHP 8.2+
+image with PDO SQLite. If NetworkX is unavailable, graph queries return HTTP 503.
+Setting `PHP_CALL_GRAPH_ANALYSIS_URL=` and recreating `web` with `--no-deps`
+enables PHP traversal for comparison.
 
 The view defaults to eight steps in each direction and fits up to 2,000 methods
 and 6,000 call edges. Web traversal allows one consecutive vendor method. The page
 reports when it reaches a limit. Highlighted routes can include inferred calls and
-configured queue transitions. Run `docker compose run --rm php php tests/web.php`
-to check PHP traversal.
-With the NetworkX version from `analysis/Dockerfile` installed, run
-`python -B -m unittest discover -s analysis` for the Python tests.
+configured queue transitions. The PHP traversal check runs with
+`docker compose run --rm php php tests/web.php`. The Python tests run with
+`python -B -m unittest discover -s analysis` and require the NetworkX version
+specified in `analysis/Dockerfile`.

@@ -1,27 +1,27 @@
 # PHP Call Graph 0.3.0
 
-Keep one SQLite graph up to date as you edit files or switch Git branches.
-The web explorer can keep reading the previous graph until the new one is ready.
+The watcher updates a single SQLite graph after file edits or Git branch changes.
+The web explorer reads the previous graph until the new one is ready.
 
 ## What changed
 
-- Run `pcg --watch` to follow Git changes. Enable `watch.local_changes` to
-  include uncommitted edits. A Bash loop starts PHP only for a build.
-- Reuse PHPStan results, Composer maps and compiled Symfony metadata across
-  builds. The SQLite analysis cache tracks dependencies and symbol references
-  to find files that need another pass.
-- Set `workers` in YAML or pass `--workers=4` to analyse large batches in
-  parallel. The default is one worker.
-- Export static calls directly to SQLite at vendor depth zero or one.
+- `pcg --watch` follows Git changes. The `watch.local_changes` setting includes
+  uncommitted edits. A Bash loop starts PHP only for a build.
+- The indexer reuses PHPStan results, Composer maps and compiled Symfony metadata
+  across builds. The SQLite analysis cache tracks dependencies and symbol
+  references to identify files that need another pass.
+- The YAML setting `workers` and the CLI option `--workers=4` control parallel
+  analysis of large batches. The default is one worker.
+- The indexer exports static calls directly to SQLite at vendor depth zero or one.
   Trace imports, test runs and manual async maps still use the graph builder.
-- Update changed groups of calls in a temporary copy of the graph.
-  A writer lock prevents simultaneous updates to the same output.
+- The SQLite writer updates changed groups of calls in a temporary copy of the
+  graph. A writer lock prevents simultaneous updates to the same output.
 
 ## Upgrading from 0.2.0
 
-Rebuild the CLI image with `docker compose build php` for `fd-find`, Git and
-`pcntl`. Keep the same cache mount and project path inside Docker. The first
-build imports compatible JSON cache entries and leaves the original files
+The updated CLI image includes `fd-find`, Git and `pcntl`. The rebuild command
+is `docker compose build php`. Cache reuse requires the same cache mount and
+project path inside Docker. The first build imports compatible JSON cache entries and leaves the original files
 in place. Incompatible graph databases are rebuilt automatically.
 
 [Watch mode](README.md#watch-mode) ·
@@ -29,32 +29,31 @@ in place. Incompatible graph databases are rebuilt automatically.
 
 # PHP Call Graph 0.2.0
 
-Search a whole PHP project by class or method and see which entry points can
-reach it. The 3D explorer highlights routes to the selected method while
+The explorer supports project-wide searches by class or method and identifies the entry
+points that reach a method. The 3D view highlights routes to the selected method while
 keeping surrounding calls visible.
 
 ## What changed
 
-- Build a reusable SQLite index with `--format=sqlite`. The web UI queries
+- `--format=sqlite` builds a reusable project index. The web UI queries
   NetworkX for paths and picks up a rebuilt index without a restart.
-- Follow calls from controllers, console commands and queue handlers.
+- The explorer traces calls from controllers, console commands and queue handlers.
   Queue nodes show asynchronous transitions. Projects without registered
   entry points can use methods with no incoming calls as candidate roots.
-- Run tests with `--run` or import Xdebug traces with `--trace`. The graph
+- `--run` traces a test command, and `--trace` imports Xdebug traces. The graph
   distinguishes static calls, calls confirmed by tests and calls seen only
   at runtime. An unconfirmed edge alone does not prove a coverage gap.
-- Configure test suites in YAML, run them in parallel and reuse snapshots
-  for unchanged suites. The Docker CLI image includes Xdebug 3.5.3.
-- Limit dependency traversal with `--vendor-depth` and hide vendor nodes
-  in the explorer. Adjust the layout and pan with the arrow keys.
+- YAML test suites support parallel execution and snapshot reuse for unchanged
+  suites. The Docker CLI image includes Xdebug 3.5.3.
+- `--vendor-depth` limits dependency traversal. The explorer supports hiding
+  vendor nodes, adjusting the layout and panning with the arrow keys.
 
 ## Upgrading from 0.1.4
 
-Run `composer install` to install the YAML parser. Docker users should rebuild
-the CLI image with `docker compose build php`. Single-method exports now default
-to 3D. Pass `--format=html` to keep the previous 2D view.
+The YAML parser is installed by `composer install`. Docker installations require
+a CLI image rebuild with `docker compose build php`. Single-method exports now
+default to 3D. `--format=html` selects the previous 2D view.
 
 [Docker quick start](README.md#quick-start-with-docker) ·
 [Инструкция на русском](README.ru.md#быстрый-старт-с-docker).
-Keep machine-specific paths and test commands in the Git-ignored
-`call-graph.local.yaml`.
+The Git-ignored `call-graph.local.yaml` holds machine-specific paths and test commands.

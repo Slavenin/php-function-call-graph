@@ -1,51 +1,52 @@
 # PHP Call Graph for PhpStorm
 
-The **PHP Call Graph** tool window opens below the PHP editor by default.
-If PhpStorm restores a previous position, right-click the tool window header
-and choose a bottom position under **Move to**.
-It uses the same index, API, and 3D view as the browser.
+The **PHP Call Graph** tool window uses the same index, API and 3D view as the web
+explorer. By default it opens below the PHP editor. PhpStorm remembers the panel
+position. The **Move to** menu, available by right-clicking its header, includes
+the bottom docking positions.
 
 ## Install
 
-Build the ZIP with Bash, a JDK 25, and a local PhpStorm 2026.3 installation.
-Run this from the repository root.
+Building the plugin ZIP requires Bash, JDK 25 and a local PhpStorm 2026.3
+installation. The build command runs from the repository root.
 
 ```bash
 bash phpstorm-plugin/build.sh /path/to/PhpStorm
 ```
 
-In PhpStorm, open **Settings → Plugins**, use the gear menu to choose
-**Install Plugin from Disk**, and select `phpstorm-plugin/build/php-call-graph-phpstorm.zip`.
+The build produces `phpstorm-plugin/build/php-call-graph-phpstorm.zip`.
+In PhpStorm, **Install Plugin from Disk** in the gear menu under **Settings → Plugins**
+installs this ZIP.
 
 ## Use
 
-Build the SQLite index for the open project and start the web service as shown
-in the [Docker quick start](../README.md#quick-start-with-docker). The plugin
-uses `http://127.0.0.1:8094/`. If you map the container to another host port,
-set it with **Port…** in the tool window. PhpStorm stores the port per project.
+The plugin requires a SQLite index for the open project and a running web service.
+The [Docker quick start](../README.md#quick-start-with-docker) covers both.
+The default service address is `http://127.0.0.1:8094/`. The **Port…** button
+sets the host port when Docker uses a different mapping. PhpStorm stores it per project.
 
-Place the caret inside a named PHP method or function and choose
-**Show in PHP Call Graph** from the editor context menu. Click **Закрепить**
-beside **Поиск** and **Детали графа** to keep the graph in view while moving
-through source. Click **Закреплено** to follow the current method again.
+The editor context menu action **Show in PHP Call Graph** opens the graph for the
+named PHP method or function at the caret. **Закрепить**, beside **Поиск** and
+**Детали графа**, pins the current graph while the caret moves. **Закреплено**
+releases the pin and resumes tracking the current method.
 If the index associates the method with exactly one application, the
 explorer selects it and highlights routes from its entry points. Otherwise
 the explorer opens the general graph.
-Use **Поиск → Приложение** to choose a context manually.
+**Поиск → Приложение** provides manual context selection.
 
 Hiding the tool window releases the embedded browser and the 3D graph.
 Reopening it restores the graph address and lock state. When unlocked, the
 graph follows the current method.
 
-Click a node for details. Double-click a method or named function to open its
-declaration in the editor. Open the same project in PhpStorm that you indexed,
-so the file paths relative to its root match. If a declaration has moved to
-another file, rebuild the index.
+A single click shows node details. A double-click on a method or named function opens
+its declaration in the editor. Navigation resolves file paths relative to the project root,
+so the open project must match the indexed project. Moving a declaration to another file
+requires an index rebuild.
 
 **Reload Page** reloads the current explorer URL without using the browser cache.
 It keeps the method and filters in the URL. It does not rebuild the index.
-Use **Open in Browser** if the embedded browser is unavailable or cannot render
-the graph.
+**Open in Browser** opens the graph in an external browser when the embedded
+browser is unavailable or cannot render it.
 
 ## Code and checks
 
