@@ -24,7 +24,7 @@ final class AnalysisClient
     }
 
     /**
-     * @param array{target: int, depth: int, app: string, vendor: int, start?: int, targetName?: string} $parameters
+     * @param array{depth: int, app: string, vendor: int, target?: int, start?: int, targetName?: string, component?: int, diffMethod?: string} $parameters
      */
     public function query(string $action, array $parameters): array
     {
@@ -77,9 +77,17 @@ final class AnalysisClient
             'truncated' => $data['truncated'],
         ];
 
-        if ($action === 'overview') {
+        if ($action === 'overview' || $action === 'diff') {
             $result['entries'] = self::listField($data, 'entries');
             $result['highlighted'] = self::listField($data, 'highlighted');
+        }
+
+        if ($action === 'diff') {
+            if (!is_array($data['diff'] ?? null)) {
+                throw new RuntimeException('The analysis response lacks branch diff information.');
+            }
+            $result['diff'] = $data['diff'];
+            $result['changed'] = self::listField($data, 'changed');
         }
 
         return $result;

@@ -8,7 +8,7 @@ use PhpCallGraph\Graph\GraphSlice;
 
 final class Html3dRenderer
 {
-    /** @param array{entries: list<array>, highlighted: list<int>, truncated: bool}|null $overview */
+    /** @param array{entries: list<array>, highlighted: list<int>, truncated: bool, diff?: array, changed?: list<string>}|null $overview */
     public function render(GraphSlice $slice, string $mode = 'slice', ?array $overview = null): string
     {
         $json = (new JsonRenderer())->render($slice);
@@ -40,6 +40,7 @@ input[type=search] { width: 100%; margin-bottom: 8px; cursor: text; }
 fieldset { margin: 12px 0 0; padding: 0; border: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 5px 8px; }
 legend { padding: 0; margin-bottom: 5px; font-size: 12px; font-weight: 650; }
 fieldset label { font-size: 11px; display: flex; align-items: center; gap: 4px; }
+fieldset label[hidden] { display: none; }
 fieldset input { margin: 0; accent-color: var(--color); }
 #vendorFilter { display: block; margin-top: 12px; font-size: 12px; }
 #vendorFilter[hidden] { display: none; }
@@ -50,15 +51,29 @@ fieldset input { margin: 0; accent-color: var(--color); }
 #stage { min-width: 0; min-height: 0; position: relative; overflow: hidden; }
 #app.embedded:not(.showDetails) { grid-template: 1fr / minmax(0, 1fr); }
 #app.embedded:not(.showDetails) aside, #app:not(.embedded) #panelToggle { display: none; }
-#panelToggle { position: absolute; top: 12px; right: 16px; z-index: 2; }
+#graphTools { position: absolute; top: 8px; right: 8px; z-index: 2; display: flex; flex-direction: column;
+  align-items: flex-end; gap: 5px; max-width: calc(100% - 16px); max-height: calc(100% - 16px); pointer-events: none; }
+#graphTools > * { pointer-events: auto; }
+#graphLegend { overflow: auto; max-width: 100%; color: #e5f1fc; background: #101f30;
+  border: 1px solid #314861; border-radius: 7px; font-size: 12px; }
+#graphLegend summary { cursor: pointer; padding: 6px 9px; font-weight: 600; }
+#graphLegend summary:focus-visible { outline: 2px solid #6dd9ef; outline-offset: -2px; }
+#graphLegend .key { padding: 0 10px 8px; }
+#graphLegend h2 { font-size: 12px; margin: 4px 0; }
+#graphLegend ul { list-style: none; padding: 0; margin: 0 0 6px; }
+#graphLegend li { display: flex; align-items: center; gap: 7px; min-height: 19px; }
+#graphLegend li::before { content: ""; flex: 0 0 9px; height: 9px; border-radius: 50%; background: var(--color); }
+#graphLegend #linkKey li::before { flex-basis: 18px; height: 3px; border-radius: 1px; }
+#graphLegend p { max-width: 26ch; margin: 4px 0; color: #b3cde4; }
 #layoutControls { margin: 14px 0; font-size: 13px; }
-#layoutControls select { background: #172d44; color: inherit; border: 1px solid #314861; border-radius: 6px; padding: 6px; }
-#layoutControls label { display: flex; align-items: center; justify-content: space-between; margin-top: 9px; }
-#spacing { width: 115px; accent-color: #67d2ee; }
+#layout { display: flex; flex-wrap: wrap; }
+#layout label { font-size: inherit; padding: 5px 2px; cursor: pointer; }
+.spacing { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; margin-top: 9px; }
+.spacing button { padding: 3px 8px; }
+#spacing { flex: 1 1 60px; min-width: 40px; accent-color: #67d2ee; }
+#spacingValue { min-width: 3ch; text-align: right; font-variant-numeric: tabular-nums; }
 #graph, #labels { position: absolute; inset: 0; }
-#counter, #help { position: absolute; left: 16px; pointer-events: none; color: #b3cde4; font-size: 12px; background: #08121fcc; padding: 7px; border-radius: 7px; }
-#help { bottom: 12px; }
-#counter { top: 12px; }
+#counter { position: absolute; top: 12px; left: 16px; pointer-events: none; color: #b3cde4; font-size: 12px; background: #08121fcc; padding: 7px; border-radius: 7px; }
 #labels { pointer-events: none; }
 #labels span { position: absolute; color: #ecf5ff; white-space: nowrap; transform: translateX(-50%); font-size: 12px; padding: 3px 6px; border-radius: 5px; background: #0d1d30ed; }
 #labels .route { color: #ffb66c; }
@@ -68,6 +83,7 @@ fieldset input { margin: 0; accent-color: var(--color); }
 #labels .entry { color: #c3d7ff; }
 #labels .candidate { color: #e6cfff; }
 #labels .goal { color: #ffdf8a; }
+#labels .diff-focus { color: #ff8585; box-shadow: inset 0 -2px currentColor; }
 #labels .main { font-size: 14px; font-weight: 650; }
 #tooltip {
   position: absolute; z-index: 3; pointer-events: none; box-sizing: border-box;
@@ -81,7 +97,7 @@ fieldset input { margin: 0; accent-color: var(--color); }
 hr { border: 0; border-top: 1px solid #30445a; margin: 13px 0; }
 #list, #edgeDetails { margin-top: 8px; }
 #err { color: #ff997f; line-height: 1.4; }
-@media (max-width: 680px) { #app { grid-template-columns: 1fr; grid-template-rows: 36dvh minmax(0, 1fr); } aside { padding: 10px; border-right: 0; border-bottom: 1px solid #253951; } #help { font-size: 10px; } }
+@media (max-width: 680px) { #app { grid-template-columns: 1fr; grid-template-rows: 36dvh minmax(0, 1fr); } aside { padding: 10px; border-right: 0; border-bottom: 1px solid #253951; } }
 </style>
 </head>
 <body>
@@ -98,8 +114,18 @@ hr { border: 0; border-top: 1px solid #30445a; margin: 13px 0; }
     </div>
     <div class="toolbar"><button id="back" type="button">← Назад</button><button id="reset" type="button">К началу</button></div>
     <div id="layoutControls" hidden>
-      <label>Раскладка <select id="layout"><option value="flow">Слева направо</option><option value="free">Свободная</option></select></label>
-      <label>Шаг веток <input id="spacing" type="range" min="60" max="240" step="15" value="120"></label>
+      <fieldset id="layout">
+        <legend>Раскладка</legend>
+        <label><input id="flowLayout" type="radio" name="layout" value="flow" checked>Слева направо</label>
+        <label><input id="freeLayout" type="radio" name="layout" value="free">Свободная</label>
+      </fieldset>
+      <div class="spacing">
+        <label for="spacing">Шаг веток</label>
+        <button id="lessSpacing" type="button" aria-label="Уменьшить шаг веток">−</button>
+        <input id="spacing" type="range" min="60" max="240" step="15" value="120">
+        <button id="moreSpacing" type="button" aria-label="Увеличить шаг веток">+</button>
+        <output id="spacingValue" for="spacing">120</output>
+      </div>
     </div>
     <fieldset id="filters">
       <legend>Связи</legend>
@@ -107,6 +133,7 @@ hr { border: 0; border-top: 1px solid #30445a; margin: 13px 0; }
       <label style="--color:#56dbad"><input type="checkbox" value="confirmed" checked>Подтверждённые</label>
       <label style="--color:#c6a9ff"><input type="checkbox" value="runtime" checked>Только в тестах</label>
       <label style="--color:#fb923c"><input type="checkbox" value="async" checked>Асинхронные</label>
+      <label id="implementsFilter" hidden style="--color:#f090bc"><input type="checkbox" value="implements" checked>Реализации контрактов</label>
     </fieldset>
     <label id="vendorFilter" hidden><input id="vendor" type="checkbox"> Показать vendor</label>
     <hr>
@@ -123,8 +150,25 @@ hr { border: 0; border-top: 1px solid #30445a; margin: 13px 0; }
   <div id="labels" aria-hidden="true"></div>
   <div id="tooltip" role="tooltip" hidden></div>
   <div id="counter"></div>
-  <button id="panelToggle" type="button" aria-controls="details" aria-expanded="false">Детали графа</button>
-  <div id="help">Сдвиг — стрелки · Вращение — перетаскивание · Масштаб — колесо · Клик по узлу — перейти к соседям</div>
+  <div id="graphTools">
+    <button id="panelToggle" type="button" aria-controls="details" aria-expanded="false">Детали графа</button>
+    <details id="graphLegend" hidden>
+      <summary>Легенда</summary>
+      <div class="key">
+        <h2>Узлы</h2><ul id="nodeKey"></ul>
+        <p id="vendorKey" hidden>Узлы vendor показаны темнее.</p>
+        <h2>Связи</h2><ul id="linkKey"></ul>
+        <p id="noLinks">В этом виде связей нет.</p>
+        <p id="routeKey" hidden></p>
+        <p id="contextKey" hidden>Приглушённые линии — связи вне выделенного пути.</p>
+        <h2>Управление</h2>
+        <p>Стрелки — сдвиг, с Shift — быстрее.</p>
+        <p>Перетаскивание — вращение.</p>
+        <p>Колесо мыши — масштаб.</p>
+        <p id="nodeClickKey">Клик по узлу — переход к соседям.</p>
+      </div>
+    </details>
+  </div>
 </main>
 </div>
 <script src="https://cdn.jsdelivr.net/npm/3d-force-graph@1.80.3/dist/3d-force-graph.min.js"></script>
@@ -136,13 +180,17 @@ const isPath = mode === "path";
 const isOverview = mode === "overview";
 if (isOverview) window.graphOverview = overview;
 const highlightedEdges = new Set(overview?.highlighted);
+const goalIds = new Set(overview?.changed ?? [data.target]);
+const diffFocus = overview?.diff ? data.target : null;
 const entryIds = new Set((overview?.entries ?? []).map(entry => entry.name));
 const candidateIds = new Set((overview?.entries ?? []).filter(entry => entry.kind === "candidate").map(entry => entry.name));
 const $ = id => document.getElementById(id);
+const counter = $("counter");
 const stage = $("stage");
 const colors = {
+  focus: "#ff8585",
   incoming: "#75c5fa", outgoing: "#5ce1c4", both: "#bd9aff", selected: "#ffdf8a", neutral: "#607c9f",
-  static: "#98b0cc", confirmed: "#56dbad", runtime: "#c6a9ff", async: "#fb923c",
+  static: "#98b0cc", confirmed: "#56dbad", runtime: "#c6a9ff", async: "#fb923c", implements: "#f090bc",
   context: "#636e7b", highlight: "#45e2c6", entry: "#94b8ff", candidate: "#ce9bff",
 };
 const evidenceNames = { static: "Статическая связь", confirmed: "Подтверждена тестами", runtime: "Только в тестах", async: "Асинхронный переход" };
@@ -171,7 +219,7 @@ function createModel(slice, showVendor = true) {
     if (!nodes.has(edge.from) || !nodes.has(edge.to)) continue;
     const highlighted = highlightedEdges.has(index);
     if (edge.kind !== "async") {
-      edges.push({ ...edge, type: edge.evidence, highlighted });
+      edges.push({ ...edge, type: edge.kind === "implements" ? "implements" : edge.evidence, highlighted });
       continue;
     }
     const route = edge.route ?? edge.label;
@@ -198,11 +246,12 @@ function createModel(slice, showVendor = true) {
   return { nodes, edges };
 }
 
-function neighborhood(model, selected, full, statuses) {
+function neighborhood(model, selected, full, statuses, goals = []) {
   const edges = model.edges.filter(edge => statuses.has(edge.type)
     && (full || edge.from === selected || edge.to === selected || edge.routeId === selected));
-  const ids = new Set([selected]);
+  const ids = new Set([selected, ...(full ? goals : [])]);
   const directions = new Map();
+  const contracts = new Map();
   const groupedLinks = new Map();
   const pairs = new Map();
   const highlightedNodes = new Set();
@@ -238,6 +287,11 @@ function neighborhood(model, selected, full, statuses) {
       link(from, to, type, edge);
     }
 
+    if (type === "implements") {
+      if (selected === from) contracts.set(to, "Контракт · ");
+      if (selected === to) contracts.set(from, "Реализация · ");
+      continue;
+    }
     if (selected === from || selected === routeId) direction(to, 2);
     if (selected === to || selected === routeId) direction(from, 1);
     if (selected === from && routeId !== undefined) direction(routeId, 2);
@@ -248,21 +302,21 @@ function neighborhood(model, selected, full, statuses) {
       group.forEach((item, index) => { item.curvature = 0.18 + index * 0.13; });
     }
   }
-  return { ids, edges, directions, highlightedNodes, links: [...groupedLinks.values()] };
+  return { ids, edges, directions, contracts, highlightedNodes, links: [...groupedLinks.values()] };
 }
 
 function point(node, x, y, z) {
   return { ...node, x, y, z, fx: x, fy: y, fz: z };
 }
 
-function routePositions(model, view) {
+function routePositions(model, view, goals = [data.target], spacing = 120) {
   const incoming = new Map();
   for (const link of view.links) {
     if (!link.highlighted) continue;
     if (!incoming.has(link.target)) incoming.set(link.target, []);
     incoming.get(link.target).push(link.source);
   }
-  const layers = [[data.target]];
+  const layers = [[...goals]];
   const visited = new Set(layers[0]);
   for (const layer of layers) {
     const previous = [];
@@ -284,7 +338,7 @@ function routePositions(model, view) {
       const x = (maxDistance / 2 - distance) * step;
       const node = model.nodes.get(id);
       const y = (index - (layer.length - 1) / 2) * spread + (node.kind === "route" ? 60 : 0);
-      positions.set(id, point(node, x, y, 0));
+      positions.set(id, point(node, x * spacing / 120, y * spacing / 120, 0));
     });
   });
   return positions;
@@ -321,8 +375,10 @@ function flowPositions(model, view, positions, spacing) {
 
 function placeNodes(model, view, selected, full) {
   if (isOverview && full) {
-    const positions = routePositions(model, view);
-    if ($("layout").value === "flow") flowPositions(model, view, positions, Number($("spacing").value));
+    if (!$("flowLayout").checked) return [...view.ids].map(id => ({ ...model.nodes.get(id) }));
+    const spacing = $("spacing").valueAsNumber;
+    const positions = routePositions(model, view, overview?.diff ? [data.target] : goalIds, spacing);
+    flowPositions(model, view, positions, spacing);
     return [...view.ids].map(id => positions.get(id) ?? { ...model.nodes.get(id) });
   }
   const placement = new Map([[selected, point(model.nodes.get(selected), 0, 0, 0)]]);
@@ -408,6 +464,9 @@ function routeLabel(route) {
 
 function linkDetails(link) {
   const first = link.sites[0];
+  if (first.type === "implements") {
+    return "Реализация контракта\n" + first.from + "\nКонтракт · " + first.to + "\n" + first.file + ":" + first.line;
+  }
   let overview = evidenceNames[link.type];
   if (first.type === "async") {
     overview = "Очередь: " + (first.queue ?? "имя не указано");
@@ -516,6 +575,7 @@ function renderGraph(model) {
   let view;
   let labelsDirty = true;
   let fitDistance = 0;
+  let fitOnStop = true;
 
   const graph = new ForceGraph3D($("graph"), { controlType: "orbit" })
     .backgroundColor("#08121f")
@@ -528,8 +588,8 @@ function renderGraph(model) {
     .nodeLabel(() => "")
     .linkColor(link => colors[link.type] + (isOverview && !link.highlighted ? "73" : ""))
     .linkOpacity(isOverview ? 0.96 : 0.62)
-    .linkWidth(link => isOverview ? (link.highlighted ? 3 : 0) : (isPath || link.near || link.type === "async" ? 0.85 : 0))
-    .linkDirectionalArrowLength(link => isOverview ? (link.highlighted ? 13 : 0) : (isPath || link.near || link.type === "async" ? 5 : 0))
+    .linkWidth(link => link.type === "implements" ? 1.5 : isOverview ? (link.highlighted ? 3 : 0) : (isPath || link.near || link.type === "async" ? 0.85 : 0))
+    .linkDirectionalArrowLength(link => link.type === "implements" ? 0 : isOverview ? (link.highlighted ? 13 : 0) : (isPath || link.near || link.type === "async" ? 5 : 0))
     .linkDirectionalArrowRelPos(0.73)
     .linkCurvature("curvature")
     .linkLabel(() => "")
@@ -543,7 +603,7 @@ function renderGraph(model) {
       $("edgeDetails").textContent = linkDetails(link);
       if (mode !== "slice") showDetails(true);
     })
-    .onEngineStop(() => { if (full) fitWholeGraph(); scheduleLabels(); });
+    .onEngineStop(() => { if (full && fitOnStop) fitWholeGraph(); scheduleLabels(); });
 
   graph.pauseAnimation();
   const wakeRender = renderOnDemand(() => {
@@ -610,7 +670,7 @@ function renderGraph(model) {
 
   function nodeValue(node) {
     if (isOverview) {
-      if (node.id === data.target) return 36;
+      if (goalIds.has(node.id)) return 36;
       if (node.kind === "route") return view.highlightedNodes.has(node.id) ? 30 : 2;
       if (entryIds.has(node.id)) return 25;
       return view.highlightedNodes.has(node.id) ? 18 : 0.9;
@@ -618,20 +678,53 @@ function renderGraph(model) {
     return node.kind === "route" ? (node.id === selected ? 33 : 15) : node.id === selected ? 22 : full && !isPath ? 0.9 : 4;
   }
 
-  function nodeColor(id) {
+  function nodeRole(id) {
     const node = model.nodes.get(id);
     if (isOverview) {
-      if (id === data.target) return colors.selected;
-      if (candidateIds.has(id)) return colors.candidate;
-      if (entryIds.has(id)) return colors.entry;
-      if (node.kind === "route") return colors.async;
-      return view.highlightedNodes.has(id) ? colors.highlight : colors.context;
+      if (id === diffFocus) return "focus";
+      if (goalIds.has(id)) return "selected";
+      if (candidateIds.has(id)) return "candidate";
+      if (entryIds.has(id)) return "entry";
+      if (node.kind === "route") return "async";
+      return view.highlightedNodes.has(id) ? "highlight" : "context";
     }
-    if (node.kind === "route") return colors.async;
-    const color = id === selected ? colors.selected
-      : [colors.neutral, colors.incoming, colors.outgoing, colors.both][view.directions.get(id) || 0];
-    return node.vendor ? color.replace(/[0-9a-f]{2}/g,
+    if (node.kind === "route") return "async";
+    return id === selected ? "selected" : ["neutral", "incoming", "outgoing", "both"][view.directions.get(id) || 0];
+  }
+
+  function nodeColor(id) {
+    const color = colors[nodeRole(id)];
+    return !isOverview && model.nodes.get(id).vendor ? color.replace(/[0-9a-f]{2}/g,
       channel => Math.round(parseInt(channel, 16) * 0.65).toString(16).padStart(2, "0")) : color;
+  }
+
+  function legendRows(list, labels, roles) {
+    list.replaceChildren();
+    for (const [role, text] of Object.entries(labels)) {
+      if (!roles.has(role)) continue;
+      const item = document.createElement("li");
+      item.style.setProperty("--color", colors[role]);
+      item.textContent = text;
+      list.append(item);
+    }
+  }
+
+  function updateLegend() {
+    const roles = new Set(display.map(node => nodeRole(node.id)));
+    legendRows($("nodeKey"), {
+      focus: "Выбранный метод", selected: diffFocus ? "Другой изменённый метод" : isOverview ? "Целевой метод" : "Выбранный метод",
+      entry: "Точка входа", candidate: "Возможная точка входа", highlight: "Метод на пути к цели",
+      incoming: "Вызывает выбранный метод", outgoing: "Вызывается выбранным методом", both: "Вызовы в обе стороны",
+      async: "Маршрут очереди", context: "Другой метод", neutral: "Другой метод",
+    }, roles);
+    $("vendorKey").hidden = isOverview || !display.some(node => node.vendor);
+    legendRows($("linkKey"), {
+      static: "Статический вызов", confirmed: "Подтверждён тестами", runtime: "Только в тестах",
+      async: "Через очередь", implements: "Реализация контракта",
+    }, new Set(view.links.map(link => link.type)));
+    $("noLinks").hidden = view.links.length > 0;
+    $("routeKey").hidden = !isOverview || !view.links.some(link => link.highlighted && link.type !== "implements");
+    $("contextKey").hidden = !isOverview || !view.links.some(link => !link.highlighted);
   }
 
   function go(id) {
@@ -669,7 +762,7 @@ function renderGraph(model) {
     const showContextLabels = !hasRoutes || !full || camera.position.distanceTo(graph.controls().target) < fitDistance * 0.57;
     const queues = isOverview ? [...view.highlightedNodes].filter(id => model.nodes.get(id).kind === "route") : [];
     const candidates = isOverview
-      ? new Set([data.target, selected, ...entryIds, ...queues, ...view.highlightedNodes, ...(showContextLabels ? displayById.keys() : [])])
+      ? new Set([diffFocus ?? selected, selected, ...goalIds, ...entryIds, ...queues, ...view.highlightedNodes, ...(showContextLabels ? displayById.keys() : [])])
       : new Set([selected, ...displayById.keys()]);
     const protectedPoints = [];
     if (hasRoutes) {
@@ -701,7 +794,7 @@ function renderGraph(model) {
       const positions = [y + gap, y - gap - 24];
       if (onRoute) positions.push(y + gap + 27, y - gap - 51);
       const top = positions.find(t => t >= 0 && t + 26 <= stage.clientHeight
-        && !protectedPoints.some(p => p.id !== id && Math.abs(p.x - x) < width / 2 + 9 && p.y > t - 9 && p.y < t + 33)
+        && (id === diffFocus || !protectedPoints.some(p => p.id !== id && Math.abs(p.x - x) < width / 2 + 9 && p.y > t - 9 && p.y < t + 33))
         && !boxes.some(box => Math.abs(box.x - x) < (box.width + width) / 2 && Math.abs(box.top - t) < 27));
       if (top === undefined) continue;
       boxes.push({x, top, width});
@@ -709,15 +802,16 @@ function renderGraph(model) {
       label.textContent = name;
       label.style.left = x + "px";
       label.style.top = top + "px";
-      label.classList.toggle("main", id === selected || (isOverview && id === data.target));
+      label.classList.toggle("main", id === selected || (isOverview && goalIds.has(id)));
       label.classList.toggle("route", node.kind === "route");
       label.classList.toggle("vendor", node.vendor === true);
       if (isOverview) {
-        label.classList.toggle("context", id !== data.target && !entryIds.has(id) && !view.highlightedNodes.has(id));
+        label.classList.toggle("context", !goalIds.has(id) && !entryIds.has(id) && !view.highlightedNodes.has(id));
         label.classList.toggle("highlighted", node.kind !== "route" && view.highlightedNodes.has(id));
         label.classList.toggle("entry", entryIds.has(id));
         label.classList.toggle("candidate", candidateIds.has(id));
-        label.classList.toggle("goal", id === data.target);
+        label.classList.toggle("goal", goalIds.has(id));
+        label.classList.toggle("diff-focus", id === diffFocus);
       }
       elements.append(label);
     }
@@ -728,7 +822,7 @@ function renderGraph(model) {
     const tangent = Math.tan(graph.camera().fov * Math.PI / 360);
     const ratio = stage.clientHeight / Math.max(stage.clientWidth, 1);
     let center = 0;
-    if (isOverview && $("layout").value === "flow") {
+    if (isOverview && $("flowLayout").checked) {
       const xs = display.map(node => node.x);
       center = (Math.min(...xs) + Math.max(...xs)) / 2;
     }
@@ -740,18 +834,19 @@ function renderGraph(model) {
     graph.cameraPosition({ x: center, y: 0, z: distance }, { x: center, y: 0, z: 0 }, 0);
   }
 
-  function draw(keepLayout = false) {
+  function draw(keepLayout = false, keepCamera = false) {
     showTip(null);
     const statuses = new Set([...document.querySelectorAll("#filters input:checked")].map(input => input.value));
     const selectable = id => model.nodes.has(id) && (model.nodes.get(id).kind !== "route" || statuses.has("async"));
     history = history.filter(selectable);
     if (!selectable(selected)) selected = history.pop() ?? data.target;
-    view = neighborhood(model, selected, full, statuses);
+    view = neighborhood(model, selected, full, statuses, overview?.changed);
     if (!keepLayout) {
       display = placeNodes(model, view, selected, full);
       displayById = new Map(display.map(node => [node.id, node]));
     }
 
+    updateLegend();
     const node = model.nodes.get(selected);
     $("title").textContent = node.name;
     $("meta").textContent = node.kind === "route"
@@ -763,17 +858,25 @@ function renderGraph(model) {
     for (const [id, flag] of [...view.directions].sort((a, b) => a[1] - b[1])) {
       row($("list"), id, ["", "← ", "→ ", "↔ "][flag] + model.nodes.get(id).name, nodeColor(id));
     }
+    for (const [id, label] of view.contracts) {
+      row($("list"), id, label + model.nodes.get(id).name, colors.implements);
+    }
     $("back").disabled = !history.length;
     $("near").classList.toggle("active", !full);
     $("all").classList.toggle("active", full);
     $("near").setAttribute("aria-pressed", String(!full));
     $("all").setAttribute("aria-pressed", String(full));
-    $("counter").textContent = display.length + " из " + model.nodes.size + " узлов · " + view.edges.length + " из " + model.edges.length + " связей";
+    counter.textContent = display.length + " из " + model.nodes.size + " узлов · " + view.edges.length + " из " + model.edges.length + " связей";
     if (keepLayout) {
       scheduleLabels();
       return;
     }
+    fitOnStop = !keepCamera;
     graph.warmupTicks(full && !isPath ? 65 : 0).cooldownTicks(0).graphData({ nodes: display, links: view.links });
+    if (keepCamera) {
+      scheduleLabels();
+      return;
+    }
     const distance = full ? Math.max(540, Math.sqrt(display.length) * 53)
       : Math.max(520, 485 * stage.clientHeight / Math.max(stage.clientWidth, 1));
     const z = distance * defaultTangent / Math.tan(graph.camera().fov * Math.PI / 360);
@@ -803,7 +906,7 @@ function renderGraph(model) {
   graph.controls().addEventListener("change", scheduleLabels);
   function pan(event) {
     if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey ||
-        event.target.closest?.("input, select, textarea, [contenteditable]")) return;
+        event.target.closest?.("input, select, textarea, #graphLegend, [contenteditable]")) return;
     const direction = { ArrowLeft: [0, -1], ArrowRight: [0, 1], ArrowUp: [1, 1], ArrowDown: [1, -1] }[event.key];
     if (!direction || !stage.clientHeight) return;
     event.preventDefault();
@@ -819,16 +922,37 @@ function renderGraph(model) {
   }
   document.addEventListener("keydown", pan);
   stage.addEventListener("pointerdown", event => {
-    if (!event.target.closest("button")) stage.focus({ preventScroll: true });
+    if (!event.target.closest("button, #graphLegend")) stage.focus({ preventScroll: true });
   });
   if (isOverview) {
+    if (overview?.diff) $("freeLayout").checked = true;
+    $("implementsFilter").hidden = !model.edges.some(edge => edge.type === "implements");
     $("layoutControls").hidden = false;
-    $("layout").onchange = () => {
-      $("spacing").disabled = $("layout").value === "free";
+    const spacing = $("spacing");
+    const linkForce = graph.d3Force("link");
+    const chargeForce = graph.d3Force("charge");
+    const defaultDistance = linkForce.distance();
+    const defaultCharge = chargeForce.strength();
+    let distanceScale = 1;
+    linkForce.distance((link, index, links) => defaultDistance(link, index, links) * distanceScale);
+    // Scale repulsion with distance so dense groups spread with their links.
+    chargeForce.strength((node, index, nodes) => defaultCharge(node, index, nodes) * distanceScale ** 2);
+    function updateSpacingControls() {
+      $("spacingValue").value = spacing.value;
+      $("lessSpacing").disabled = spacing.valueAsNumber <= Number(spacing.min);
+      $("moreSpacing").disabled = spacing.valueAsNumber >= Number(spacing.max);
+    }
+    function applyLayout(keepCamera) {
+      updateSpacingControls();
+      distanceScale = $("freeLayout").checked ? spacing.valueAsNumber / 120 : 1;
       full = true;
-      draw();
-    };
-    $("spacing").onchange = () => { full = true; draw(); };
+      draw(false, keepCamera);
+    }
+    $("layout").onchange = () => applyLayout(false);
+    spacing.oninput = updateSpacingControls;
+    spacing.onchange = () => applyLayout(true);
+    $("lessSpacing").onclick = () => { spacing.stepDown(); applyLayout(true); };
+    $("moreSpacing").onclick = () => { spacing.stepUp(); applyLayout(true); };
   }
   new ResizeObserver(resize).observe(stage);
   resize();
@@ -845,7 +969,7 @@ function renderGraph(model) {
   $("vendorFilter").hidden = mode !== "slice" || !data.nodes.some(node => node.vendor && node.id !== data.target);
   if (mode !== "slice") {
     $("q").hidden = true;
-    $("help").textContent = "Сдвиг — стрелки · Shift — быстрее · Вращение — перетаскивание · Масштаб — колесо · Клик по узлу — детали";
+    $("nodeClickKey").textContent = "Клик по узлу — детали.";
   }
   if (isPath) {
     $("all").textContent = "Весь путь";
@@ -874,7 +998,11 @@ function renderGraph(model) {
     else if (matches.length > 20) $("matches").append("Уточните запрос · найдено " + matches.length);
   }
 
+  $("routeKey").textContent = diffFocus ? "Толстые стрелки — цепочки вызовов выбранного метода."
+    : "Толстые стрелки — пути от точек входа к цели.";
   draw();
+  $("graphLegend").open = stage.clientWidth >= 900 && stage.clientHeight >= 450;
+  $("graphLegend").hidden = false;
 }
 
 try {
@@ -889,7 +1017,6 @@ try {
   $("err").hidden = false;
   if (mode !== "slice") showDetails(true);
   $("controls").hidden = true;
-  $("help").hidden = true;
 }
 </script>
 </body>

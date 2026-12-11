@@ -53,7 +53,7 @@ $engine = 'sqlite';
 try {
     $action = parameter('action');
 
-    if (!in_array($action, ['apps', 'search', 'entries', 'path', 'neighbors', 'overview'], true)) {
+    if (!in_array($action, ['apps', 'search', 'entries', 'path', 'neighbors', 'overview', 'diff'], true)) {
         throw new InvalidArgumentException('Неизвестный запрос.');
     }
 
@@ -61,6 +61,10 @@ try {
     $vendor = number('vendor', '1', 0, 1);
     $analysisUrl = getenv('PHP_CALL_GRAPH_ANALYSIS_URL');
     $remote = $analysisUrl !== false && $analysisUrl !== '' && !in_array($action, ['apps', 'search'], true);
+
+    if ($action === 'diff' && !$remote) {
+        throw new DomainException('Для графа изменений нужен сервис анализа NetworkX.');
+    }
     $engine = $remote ? 'networkx' : 'sqlite';
     header('X-Graph-Engine: ' . $engine);
     $reader = $remote ? null : new GraphReader(
@@ -89,18 +93,29 @@ try {
         return;
     }
 
-    $target = number('target');
-    $targetName = parameter('targetName');
+    $target = $action === 'diff' ? null : number('target');
+    $targetName = $target === null ? '' : parameter('targetName');
     $depth = number('depth', match ($action) {
         'neighbors' => '1',
-        'overview' => '8',
+        'overview', 'diff' => '8',
         default => '20',
     }, 0, 32);
 
     $start = $action === 'path' ? number('start') : null;
 
     if ($reader === null) {
-        $parameters = ['target' => $target, 'depth' => $depth, 'app' => $app, 'vendor' => $vendor];
+        $parameters = ['depth' => $depth, 'app' => $app, 'vendor' => $vendor];
+
+        if ($target !== null) {
+            $parameters['target'] = $target;
+        } else {
+            $parameters['component'] = number('component', '0', 0, 2000);
+            $diffMethod = parameter('diffMethod');
+
+            if ($diffMethod !== '') {
+                $parameters['diffMethod'] = $diffMethod;
+            }
+        }
 
         if ($targetName !== '') {
             $parameters['targetName'] = $targetName;
@@ -127,15 +142,20 @@ try {
         return;
     }
 
-    $overview = $action === 'overview' ? [
+    $overview = in_array($action, ['overview', 'diff'], true) ? [
         'entries' => $result['entries'],
         'highlighted' => $result['highlighted'],
         'truncated' => $result['truncated'],
     ] : [];
 
+    if ($action === 'diff') {
+        $overview += ['diff' => $result['diff'], 'changed' => $result['changed']];
+    }
+
     if (parameter('view') === '3d' && $result['found']) {
         $mode = match ($action) {
             'path', 'overview' => $action,
+            'diff' => 'overview',
             default => 'all',
         };
         header('Content-Type: text/html; charset=utf-8');

@@ -475,6 +475,10 @@ final class ProjectIndexer
                 }
             }
 
+            if ($classes !== []) {
+                $index->vendorDispatch[$scope] = [$classes, $aliases];
+            }
+
             $fingerprint = $dispatch === null ? null : $this->dispatchFingerprint(
                 serialize([$dispatch, $bindings, $aliases]),
                 $classes,

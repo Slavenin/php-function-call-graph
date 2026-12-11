@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace PhpCallGraph\Console;
 
+use PhpCallGraph\Analysis\BranchDiff;
 use PhpCallGraph\Analysis\ComposerVendors;
 use PhpCallGraph\Analysis\ProjectFiles;
 use PhpCallGraph\Cache\MetadataCache;
@@ -60,6 +61,7 @@ final class WatchInputs
         $phpHashes = $includePhpHashes ? [] : null;
         $digest = hash_init('sha256');
         hash_update($digest, ($git[1] ?? '') . "\0");
+        hash_update($digest, implode("\0", $git[2] ?? []) . "\0");
 
         foreach ($inputs as $file => $php) {
             if ($file === $this->out) {
@@ -81,7 +83,7 @@ final class WatchInputs
         }
 
         if ($git !== $this->gitState()) {
-            throw new RuntimeException('Git HEAD changed while checking graph inputs.');
+            throw new RuntimeException('Git references changed while checking graph inputs.');
         }
 
         return [
@@ -93,12 +95,13 @@ final class WatchInputs
         ];
     }
 
-    /** @return array{?string, ?string} */
+    /** @return array{?string, ?string, ?array{string, string}} */
     private function gitState(): array
     {
         return [
             $this->git(['symbolic-ref', '--quiet', 'HEAD']),
             $this->git(['rev-parse', '--verify', '--quiet', 'HEAD']),
+            (new BranchDiff($this->root))->baseRef(),
         ];
     }
 

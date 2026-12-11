@@ -1,6 +1,7 @@
 import sqlite3
 import unittest
 from contextlib import closing
+from unittest.mock import patch
 
 from graph import Graph
 
@@ -15,6 +16,13 @@ CREATE TABLE unavailable(app TEXT, method INT);
 CREATE TABLE apps(app TEXT);
 """
 
+DIFF_SCHEMA = """
+CREATE TABLE branch_diff(status TEXT, base_ref TEXT, base TEXT, removed INT);
+INSERT INTO branch_diff VALUES ('ready', 'origin/master', 'abcdef', 1);
+CREATE TABLE changed_methods(method INT);
+CREATE TABLE diff_implements(contract INT, implementation INT);
+"""
+
 
 def graph(sql):
     with closing(sqlite3.connect(":memory:")) as db:
@@ -24,6 +32,98 @@ def graph(sql):
 
 
 class GraphTest(unittest.TestCase):
+    def test_branch_diff_keeps_connected_routes_and_isolated_changes(self):
+        fixture = graph(DIFF_SCHEMA + """
+        INSERT INTO changed_methods VALUES (4), (5), (7), (8), (9);
+        INSERT INTO methods VALUES
+          (1, 'Controller::run', 'one.php', 1, 0, 0), (2, 'Handler::run', 'one.php', 1, 0, 0),
+          (3, 'Internal::call', 'one.php', 1, 0, 0), (10, 'Helper::run', 'one.php', 1, 0, 0),
+          (4, 'A::change', 'one.php', 1, 0, 0), (5, 'B::change', 'one.php', 1, 0, 0),
+          (6, 'Other::run', 'two.php', 1, 0, 0), (7, 'C::change', 'two.php', 1, 0, 0),
+          (8, 'Isolated::run', 'three.php', 1, 0, 0), (9, 'Vendor::run', 'vendor/test.php', 1, 1, 0);
+        INSERT INTO apps VALUES ('app');
+        INSERT INTO unavailable VALUES ('app', 8);
+        INSERT INTO entries VALUES ('app', 1, 'controller', 'route'), ('app', 6, 'command', 'other');
+        INSERT INTO calls VALUES
+          (2,4,'one.php',3,'confirmed',1), (3,4,'one.php',4,'static',0), (4,5,'one.php',5,'static',0),
+          (4,10,'one.php',6,'static',0), (6,7,'two.php',7,'static',0);
+        INSERT INTO async VALUES ('app',1,2,'one.php',2,'publish','receive');
+        """)
+        result = fixture.diff(5, "app", False, 0)
+        self.assertEqual(result["changed"], ["A::change"])
+        self.assertEqual([group["changed"] for group in result["diff"]["components"]], [2, 1])
+        self.assertEqual([group["methods"] for group in result["diff"]["components"]], [["A::change", "B::change"], ["C::change"]])
+        self.assertEqual(result["diff"]["removed"], 1)
+        self.assertEqual(result["diff"]["nodeCounts"], {"A::change": 5, "B::change": 6, "C::change": 2})
+        self.assertEqual({(edge["src"], edge["dst"]) for edge in result["edges"]}, {(1, 2), (2, 4), (3, 4)})
+        self.assertEqual({method["id"] for method in result["methods"]}, {1, 2, 3, 4})
+        self.assertEqual(result["edges"][-1]["kind"], "async")
+        focused = fixture.diff(5, "app", False, 1, "B::change")
+        self.assertEqual(focused["diff"]["selected"], 0)
+        self.assertEqual(focused["diff"]["method"], "B::change")
+        self.assertEqual(focused["target"], "B::change")
+        self.assertEqual(focused["changed"], ["A::change", "B::change"])
+        self.assertEqual({(edge["src"], edge["dst"]) for edge in focused["edges"]}, {(1, 2), (2, 4), (3, 4), (4, 5)})
+        other = fixture.diff(5, "app", False, 1)
+        self.assertEqual(other["changed"], ["C::change"])
+        self.assertEqual({method["id"] for method in other["methods"]}, {6, 7})
+
+        shared = fixture.diff(1, "", True, 0)
+        self.assertEqual(shared["diff"]["nodeCounts"]["A::change"], 3)
+        self.assertEqual(shared["entries"], [])
+        self.assertEqual(shared["changed"], ["A::change"])
+        self.assertEqual({(edge["src"], edge["dst"]) for edge in shared["edges"]}, {(2, 4), (3, 4)})
+        self.assertEqual(fixture.diff(0, "app", False, 0, "A::change")["edges"], [])
+        self.assertEqual(fixture.diff(1, "app", False, 0, "Isolated::run")["target"], "A::change")
+        isolated = fixture.diff(1, "", True, 2)
+        self.assertEqual(isolated["changed"], ["Isolated::run"])
+        self.assertEqual(isolated["edges"], [])
+
+    def test_diff_includes_implementation_routes_without_marking_the_methods_as_changed(self):
+        fixture = graph(DIFF_SCHEMA + """
+        INSERT INTO methods VALUES
+          (1, 'Calculator::rate', 'Contract.php', 3, 0, 0),
+          (2, 'Rates::rate', 'Rates.php', 7, 0, 0),
+          (3, 'OtherCountry::rate', 'OtherCountry.php', 4, 0, 0),
+          (4, 'Vendor::rate', 'vendor/Rates.php', 5, 1, 0),
+          (5, 'Controller::route', 'Controller.php', 2, 0, 0),
+          (6, 'Other::change', 'Other.php', 2, 0, 0);
+        INSERT INTO changed_methods VALUES (1), (6);
+        INSERT INTO diff_implements VALUES (1, 2), (1, 3), (1, 4);
+        INSERT INTO apps VALUES ('app');
+        INSERT INTO unavailable VALUES ('app', 3);
+        INSERT INTO entries VALUES ('app', 5, 'controller', 'route');
+        INSERT INTO calls VALUES (5,2,'Controller.php',8,'confirmed',1);
+        """)
+        scoped = fixture.diff(1, "app", False, 0)
+        self.assertEqual(scoped["diff"]["count"], 2)
+        self.assertEqual([group["nodes"] for group in scoped["diff"]["components"]], [3, 1])
+        self.assertEqual(scoped["changed"], ["Calculator::rate"])
+        self.assertEqual(
+            {(edge["src"], edge["dst"], edge["kind"], edge["evidence"], edge["hits"]) for edge in scoped["edges"]},
+            {(5, 2, "call", "confirmed", 1), (2, 1, "implements", "structural", 0)},
+        )
+        self.assertEqual([entry["id"] for entry in scoped["entries"]], [5])
+        general = fixture.diff(0, "", True, 0)
+        self.assertEqual({edge["src"] for edge in general["edges"]}, {2, 3, 4})
+        self.assertFalse(fixture.query("path", 1, 5, start=2)["found"])
+
+    def test_selected_diff_method_has_its_own_walk_budget(self):
+        fixture = graph(DIFF_SCHEMA + """
+        INSERT INTO methods VALUES
+          (1, 'A::change', 'A.php', 1, 0, 0), (2, 'B::change', 'B.php', 1, 0, 0), (3, 'C::change', 'C.php', 1, 0, 0),
+          (4, 'Caller::a', 'Caller.php', 1, 0, 0), (5, 'Caller::c', 'Caller.php', 2, 0, 0);
+        INSERT INTO changed_methods VALUES (1), (2), (3);
+        INSERT INTO calls VALUES (4,1,'Caller.php',1,'static',0), (5,3,'Caller.php',2,'static',0);
+        """)
+        with patch("graph.OVERVIEW_LIMIT", (2, 6)):
+            result = fixture.diff(1, "", False, 0, "C::change")
+        self.assertEqual(result["target"], "C::change")
+        self.assertEqual({method["id"] for method in result["methods"]}, {3, 5})
+        self.assertTrue(result["diff"]["catalogTruncated"])
+        self.assertEqual(result["diff"]["nodeCounts"]["C::change"], 2)
+        self.assertFalse(result["truncated"])
+
     def setUp(self):
         self.graph = graph("""
         INSERT INTO methods VALUES

@@ -79,7 +79,7 @@ filesystem()
 
 fingerprint()
 {
-    local head=
+    local head= base ref
     if [[ -n $top ]]; then
         head=$("${git[@]}" rev-parse --verify --quiet HEAD) || head=
     fi
@@ -89,6 +89,12 @@ fingerprint()
     else
         if [[ $branches == 1 ]]; then
             printf '%s\0' "$head"
+            for ref in refs/remotes/origin/master refs/heads/master refs/remotes/origin/main refs/heads/main; do
+                if base=$("${git[@]}" rev-parse --verify --quiet "$ref"); then
+                    printf '%s\0%s\0' "$ref" "$base"
+                    break
+                fi
+            done
         fi
         if [[ $local_changes == 1 ]]; then
             worktree || return "$?"

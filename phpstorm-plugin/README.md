@@ -34,6 +34,12 @@ explorer selects it and highlights routes from its entry points. Otherwise
 the explorer opens the general graph.
 **Поиск → Приложение** provides manual context selection.
 
+**Изменения ветки** opens the [branch diff view](../README.md#branch-changes).
+The menu lists changed methods by class. Selecting a method shows its direct and
+indirect callers. The pin keeps the diff view open while the caret moves in the
+editor. **Легенда** in the upper-right corner of the graph explains the visible
+node and edge colors and lists the keyboard and mouse controls.
+
 Hiding the tool window releases the embedded browser and the 3D graph.
 Reopening it restores the graph address and lock state. When unlocked, the
 graph follows the current method.

@@ -7,16 +7,22 @@ const frame = $("frame");
 const stage = document.querySelector("main");
 const searchToggle = $("search-toggle");
 const detailsToggle = $("details-toggle");
+const diffToggle = $("diff-toggle");
+const components = $("diff-component");
 const short = name => name.split("\\").at(-1);
 const scope = () => ({ app: $("app").value, vendor: $("vendor").checked ? 1 : 0 });
 const kindLabels = { queue: "Очередь", command: "Команда", controller: "Контроллер", listener: "Событие", candidate: "Возможный вход" };
 let target = null;
+let focusedMethod = null;
 let searchTimer;
 let searchController;
 let graphController;
 let searchRevision = 0;
 let graphRevision = 0;
 let panel = null;
+let diffMode = false;
+let component = 0;
+let diffMethod = null;
 
 window.pcgInitLock = (locked, send) => {
   const lock = $("lock-toggle");
@@ -88,10 +94,10 @@ function clearGraph() {
   detailsToggle.disabled = true;
   if (panel === "details") showPanel(null);
   frame.hidden = true;
+  $("graph-count").replaceChildren();
   frame.removeAttribute("srcdoc");
   $("empty").hidden = false;
   setLoading(stage, "graph-loading", false);
-  $("legend").hidden = true;
   $("entries").hidden = true;
   $("entry-results").replaceChildren();
 }
@@ -99,8 +105,6 @@ function clearGraph() {
 function showEntries(entries) {
   const hasCandidates = entries.some(entry => entry.kind === "candidate");
   const onlyCandidates = hasCandidates && entries.every(entry => entry.kind === "candidate");
-  $("legend").querySelector(".candidate").hidden = !hasCandidates;
-  $("legend").querySelector(".entry").hidden = onlyCandidates;
   const title = onlyCandidates ? "Возможные точки входа" : "Точки входа";
   $("entry-title").textContent = entries.length ? title + " · " + entries.length : title;
   $("entries").hidden = false;
@@ -122,30 +126,130 @@ function showEntries(entries) {
   }
 }
 
+function setDiffMode(active) {
+  diffMode = active;
+  component = 0;
+  diffMethod = null;
+  diffToggle.setAttribute("aria-pressed", String(active));
+  components.hidden = true;
+  $("diff-summary").textContent = "";
+  $("empty").textContent = active ? "В выбранном графе нет изменённых методов." : "Выберите метод, чтобы открыть граф вызовов.";
+}
+
+const nodePlural = new Intl.PluralRules("ru");
+const nodeUnits = {one: "узел", few: "узла", many: "узлов"};
+
+function listChangedMethods(groups, nodeCounts) {
+  const classes = new Map();
+  const shortNames = new Map();
+  for (const group of groups) {
+    for (const name of group.methods) {
+      const separator = name.indexOf("::");
+      const className = separator < 0 ? "" : name.slice(0, separator);
+      if (!classes.has(className)) {
+        classes.set(className, []);
+        shortNames.set(short(className), (shortNames.get(short(className)) ?? 0) + 1);
+      }
+      classes.get(className).push({ name, label: separator < 0 ? name : name.slice(separator + 2) });
+    }
+  }
+  const labelFor = name => name ? (shortNames.get(short(name)) > 1 ? name : short(name)) : "Функции";
+  const sections = document.createDocumentFragment();
+  for (const name of [...classes.keys()].sort((a, b) => labelFor(a).localeCompare(labelFor(b)))) {
+    const section = document.createElement("optgroup");
+    section.label = labelFor(name);
+    section.title = name;
+    for (const method of classes.get(name).sort((a, b) => a.label.localeCompare(b.label))) {
+      const count = nodeCounts?.[method.name];
+      const label = count === undefined ? method.label : `${method.label} · ${count} ${nodeUnits[nodePlural.select(count)]}`;
+      const option = new Option(label, method.name);
+      option.title = method.name;
+      section.append(option);
+    }
+    sections.append(section);
+  }
+  components.replaceChildren(sections);
+}
+
+function showDiff(info, truncated) {
+  component = info.selected;
+  diffMethod = info.method;
+  listChangedMethods(info.components, info.nodeCounts);
+  const methodCount = components.options.length;
+  if (methodCount > 1) {
+    // Keep the last group above the PhpStorm status bar when the native menu opens downwards.
+    for (let index = 0; index < 2; index++) {
+      const padding = new Option("\u00a0", "");
+      padding.disabled = true;
+      components.add(padding);
+    }
+  }
+  const group = info.components[component];
+  components.value = diffMethod ?? "";
+  components.hidden = !methodCount;
+  const summary = [];
+  if (info.base) summary.push(`${info.baseRef} (${info.base.slice(0, 9)})`);
+  if (group) summary.push(`Группа ${component + 1} из ${info.components.length} · Изменено методов в группе: ${group.changed} из ${info.count}`);
+  if (info.removed) summary.push(`Удалено объявлений ${info.removed}`);
+  if (info.status === "partial") summary.push("Часть PHP-файлов не удалось разобрать");
+  if (truncated) summary.push("Достигнут предел обхода");
+  else if (info.catalogTruncated) summary.push("Состав групп ограничен обходом");
+  $("diff-summary").textContent = summary.join(" · ");
+  if (!info.components.length) {
+    $("empty").textContent = {
+      "old-index": "Пересоберите SQLite-индекс, чтобы добавить сведения об изменениях ветки.",
+      "no-base": "Нет общей базы с master или main. Проверьте Git и пересоберите индекс.",
+      unavailable: "Не удалось прочитать Git diff при сборке индекса.",
+    }[info.status] ?? "В выбранном графе нет изменённых методов.";
+  }
+}
+
 async function showGraph() {
   clearGraph();
   status();
-  if (target === null) return;
+  if (!diffMode && target === null) return;
   if (!$("depth").validity.valid) {
     showPanel("search");
     $("depth").reportValidity();
     return;
   }
-  if (target.vendor && !$("vendor").checked) {
+  if (!diffMode && target.vendor && !$("vendor").checked) {
     showError("Целевой метод находится в скрытом vendor.");
     return;
   }
   const current = graphRevision;
   const depth = $("depth").value;
   const selectedScope = scope();
+  const remember = () => {
+    const share = new URLSearchParams({ ...selectedScope, depth });
+    if (diffMode) {
+      share.set("mode", "diff");
+      share.set("component", component);
+      if (diffMethod) share.set("diffMethod", diffMethod);
+      if (focusedMethod) share.set("target", focusedMethod);
+    } else {
+      share.set("target", target.name);
+    }
+    history.replaceState(null, "", "?" + share);
+  };
+  remember();
   graphController = new AbortController();
   $("empty").hidden = true;
   setLoading(stage, "graph-loading", true);
 
   try {
-    const response = await request("overview", {
-      ...selectedScope, target: target.id, targetName: target.name, depth, view: "3d",
-    }, graphController.signal);
+    const query = diffMode ? { component } : { target: target.id, targetName: target.name };
+    if (diffMode && diffMethod) query.diffMethod = diffMethod;
+    const response = await request(diffMode ? "diff" : "overview", { ...selectedScope, ...query, depth, view: "3d" }, graphController.signal);
+    if (diffMode && response.headers.get("Content-Type")?.startsWith("application/json")) {
+      const { diff, truncated } = await response.json();
+      if (graphRevision !== current) return;
+      setLoading(stage, "graph-loading", false);
+      $("empty").hidden = false;
+      showDiff(diff, truncated);
+      remember();
+      return;
+    }
     const html = await response.text();
     if (graphRevision !== current) return;
     frame.onload = () => {
@@ -160,6 +264,7 @@ async function showGraph() {
         return;
       }
       const graphDocument = frame.contentDocument;
+      $("graph-count").replaceChildren(graphDocument.getElementById("counter"));
       const innerToggle = graphDocument.getElementById("panelToggle");
       innerToggle.hidden = true;
       detailsToggle.disabled = false;
@@ -169,12 +274,11 @@ async function showGraph() {
         else if (panel === "details") showPanel(null, false);
       });
       if (innerToggle.getAttribute("aria-expanded") === "true") showPanel("details", false);
-      $("legend").hidden = false;
       showEntries(overview.entries);
+      if (overview.diff) showDiff(overview.diff, overview.truncated);
       if (document.activeElement === document.body) frame.focus({ preventScroll: true });
       status(overview.truncated ? "Граф ограничен глубиной или числом связей." : "");
-      const share = new URLSearchParams({ ...selectedScope, target: target.name, depth });
-      history.replaceState(null, "", "?" + share);
+      remember();
     };
     frame.srcdoc = html;
     frame.hidden = false;
@@ -188,8 +292,10 @@ async function showGraph() {
 
 function selectMethod(method) {
   cancelSearch();
+  setDiffMode(false);
   showPanel(null);
   target = method;
+  focusedMethod = method.name;
   field.value = short(method.name);
   field.title = method.name;
   showGraph();
@@ -248,9 +354,33 @@ searchToggle.addEventListener("click", () => {
   if (panel === "search") field.focus();
 });
 detailsToggle.addEventListener("click", () => showPanel(panel === "details" ? null : "details"));
+diffToggle.addEventListener("click", () => {
+  cancelSearch();
+  setDiffMode(!diffMode);
+  if (diffMode) diffMethod = focusedMethod;
+  if (!diffMode && !target) {
+    const url = new URL(location.href);
+    url.searchParams.delete("mode");
+    url.searchParams.delete("component");
+    url.searchParams.delete("diffMethod");
+    history.replaceState(null, "", url);
+    showPanel("search");
+    if (focusedMethod) search(focusedMethod, true);
+    else search(field.value.trim());
+  }
+  showGraph();
+});
+components.addEventListener("change", () => {
+  const option = components.selectedOptions[0];
+  if (!option || option.disabled) return;
+  diffMethod = option.value;
+  showGraph();
+});
 
 field.addEventListener("input", () => {
+  setDiffMode(false);
   target = null;
+  focusedMethod = null;
   field.removeAttribute("title");
   clearGraph();
   search(field.value.trim());
@@ -267,19 +397,23 @@ field.addEventListener("keydown", event => {
 for (const id of ["app", "vendor"]) {
   $(id).addEventListener("change", () => {
     updateScopeHint();
-    if (target) showGraph();
+    if (diffMode) component = 0;
+    if (diffMode || target) showGraph();
     else search(field.value.trim());
   });
 }
 $("depth").addEventListener("change", () => {
-  if (target) showGraph();
+  if (diffMode) component = 0;
+  if (diffMode || target) showGraph();
 });
 
 async function init() {
   const link = new URLSearchParams(location.search);
   const q = link.get("target");
+  focusedMethod = q;
   field.value = q ?? "";
-  if (!q) showPanel("search");
+  setDiffMode(link.get("mode") === "diff");
+  if (!q && !diffMode) showPanel("search");
   try {
     const response = await request("apps");
     const { apps } = await response.json();
@@ -293,12 +427,18 @@ async function init() {
     if (link.has("depth")) $("depth").value = link.get("depth");
     // The PhpStorm plugin sends an empty app and omits the explorer's filters.
     const suggestApp = app === "" && !link.has("vendor") && !link.has("depth");
-    if (q) search(q, true, suggestApp);
+    if (diffMode) {
+      diffMethod = link.get("diffMethod") ?? (link.has("component") ? null : focusedMethod);
+      const requestedComponent = Number(link.get("component"));
+      if (Number.isInteger(requestedComponent) && requestedComponent >= 0 && requestedComponent <= 2000) component = requestedComponent;
+      showGraph();
+    } else if (q) search(q, true, suggestApp);
   } catch (error) {
     showError(error.message);
   } finally {
     $("app").disabled = false;
     field.disabled = false;
+    diffToggle.disabled = false;
   }
 }
 

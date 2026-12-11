@@ -20,6 +20,9 @@ final class ProjectIndex
     /** @var array<string, string|list<array>|null> */
     public array $proxyFacts = [];
 
+    /** @var array<string, array{array<string, ClassInfo>, array<string, string>}> */
+    public array $vendorDispatch = [];
+
     /** @var array<string, array<string, true>>|null */
     private ?array $implementors = null;
 
@@ -137,6 +140,70 @@ final class ProjectIndex
         }
 
         return $this->resolveImplementorMethods($className, $method);
+    }
+
+    /**
+     * @param list<MethodInfo> $contracts
+     * @return array<string, array<string, true>>
+     */
+    public function contractImplementations(array $contracts, ComposerVendors $vendors): array
+    {
+        $implementations = [];
+        $record = function (ProjectIndex $dispatch, array $aliases, ?string $scope) use ($contracts, $vendors, &$implementations): void {
+            foreach ($contracts as $contract) {
+                $class = $contract->className;
+                $original = $dispatch->classes[$class]->methods[strtolower($contract->name)] ?? null;
+
+                if ($original === null) {
+                    continue;
+                }
+
+                $contractId = isset($this->methods[$aliases[$original->id] ?? '']) ? $aliases[$original->id] : $original->id;
+
+                if ($contractId !== $contract->id || ($scope === null && $contract->vendor && $this->vendorDispatch !== [])) {
+                    continue;
+                }
+
+                foreach ($dispatch->resolveImplementorMethods($class, $contract->name) as $implementation) {
+                    $method = $this->methods[$aliases[$implementation] ?? $implementation] ?? $this->methods[$implementation] ?? null;
+
+                    if ($method === null || $method->abstract || $method->id === $contract->id
+                        || ($scope === null && $method->vendor && $this->vendorDispatch !== [])) {
+                        continue;
+                    }
+
+                    if ($scope !== null && !$method->vendor && $contract->vendor) {
+                        $installation = $vendors->scope($method->file);
+
+                        if ($installation !== null && $installation !== $scope) {
+                            continue;
+                        }
+                    }
+                    $implementations[$contract->id][$method->id] = true;
+                }
+            }
+        };
+
+        if ($contracts === []) {
+            return [];
+        }
+
+        $record($this, [], null);
+
+        if ($this->vendorDispatch !== []) {
+            $projectClasses = $this->classes;
+            foreach ($this->vendorDispatch as [$classes]) {
+                $projectClasses = array_diff_key($projectClasses, $classes);
+            }
+
+            foreach ($this->vendorDispatch as $scope => [$classes, $aliases]) {
+                $dispatch = new self();
+                $dispatch->classes = $classes + $projectClasses;
+                $record($dispatch, $aliases, $scope);
+            }
+        }
+
+        return $implementations;
     }
 
     /** @return list<string> */

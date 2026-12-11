@@ -10,6 +10,7 @@
 <body>
 <header class="panel-buttons" aria-label="Панели графа">
   <button id="search-toggle" type="button" aria-controls="search-panel" aria-expanded="false">Поиск</button>
+  <button id="diff-toggle" type="button" aria-pressed="false" disabled>Изменения ветки</button>
   <button id="details-toggle" type="button" aria-expanded="false" disabled>Детали графа</button>
   <button id="lock-toggle" type="button" aria-label="Закрепить граф" aria-pressed="false" hidden>
     <svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
@@ -19,8 +20,11 @@
     </svg>
     <span>Закрепить</span>
   </button>
+  <select id="diff-component" aria-label="Изменённые методы по классам" hidden></select>
+  <div id="graph-count"></div>
 </header>
 <aside id="search-panel" aria-label="Поиск по графу вызовов" hidden>
+  <p id="diff-summary" role="status"></p>
   <div id="app-scope" hidden>
     <label for="app">Приложение</label>
     <select id="app" disabled><option value="">Общий граф</option></select>
@@ -32,19 +36,6 @@
   <div id="target-results" class="results" aria-live="polite" aria-busy="false"></div>
   <label for="depth">Глубина <input id="depth" type="number" min="0" max="32" value="8" required></label>
   <p id="status" role="status"></p>
-  <ul id="legend" aria-label="Обозначения графа" hidden>
-    <li class="goal">Цель</li>
-    <li class="entry">Точка входа</li>
-    <li class="candidate" hidden>Возможный вход</li>
-    <li class="route">Узел на пути</li>
-    <li class="queue">Очередь</li>
-    <li class="context">Другие узлы</li>
-    <li class="line static">Статические</li>
-    <li class="line confirmed">Подтверждены тестами</li>
-    <li class="line runtime">Только в тестах</li>
-    <li class="line async">Через очередь</li>
-    <li class="path">Толстые яркие линии — путь к цели</li>
-  </ul>
   <section id="entries" hidden>
     <h2 id="entry-title">Точки входа</h2>
     <ul id="entry-results" class="results" aria-live="polite"></ul>

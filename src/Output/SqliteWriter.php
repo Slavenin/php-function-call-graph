@@ -6,6 +6,7 @@ namespace PhpCallGraph\Output;
 
 use PDO;
 use PDOException;
+use PhpCallGraph\Analysis\BranchDiff;
 use PhpCallGraph\Analysis\ComposerVendors;
 use PhpCallGraph\Analysis\MethodInfo;
 use PhpCallGraph\Analysis\ProjectIndex;
@@ -18,7 +19,7 @@ final class SqliteWriter
 {
     public const BUSY = 75;
     private const APPLICATION_ID = 0x50434731;
-    private const SCHEMA_VERSION = 2;
+    private const SCHEMA_VERSION = 4;
     private const TABLES = [
         'methods' => 'CREATE TABLE methods(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, file TEXT NOT NULL, line INTEGER NOT NULL, vendor INTEGER NOT NULL, infra INTEGER NOT NULL)',
         'calls' => 'CREATE TABLE calls(src INTEGER NOT NULL REFERENCES methods(id), dst INTEGER NOT NULL REFERENCES methods(id), file TEXT NOT NULL, line INTEGER NOT NULL, evidence TEXT NOT NULL, hits INTEGER NOT NULL)',
@@ -28,6 +29,9 @@ final class SqliteWriter
         'entries' => 'CREATE TABLE entries(app TEXT NOT NULL, method INTEGER NOT NULL REFERENCES methods(id), kind TEXT NOT NULL, label TEXT NOT NULL, PRIMARY KEY(app, method, kind, label)) WITHOUT ROWID',
         'excluded' => 'CREATE TABLE excluded(app TEXT NOT NULL, src INTEGER NOT NULL REFERENCES methods(id), dst INTEGER NOT NULL REFERENCES methods(id), file TEXT NOT NULL, line INTEGER NOT NULL, PRIMARY KEY(app, src, dst, file, line)) WITHOUT ROWID',
         'unavailable' => 'CREATE TABLE unavailable(app TEXT NOT NULL, method INTEGER NOT NULL REFERENCES methods(id), PRIMARY KEY(app, method)) WITHOUT ROWID',
+        'branch_diff' => 'CREATE TABLE branch_diff(status TEXT NOT NULL, base_ref TEXT NOT NULL, base TEXT NOT NULL, removed INTEGER NOT NULL)',
+        'changed_methods' => 'CREATE TABLE changed_methods(method INTEGER PRIMARY KEY REFERENCES methods(id))',
+        'diff_implements' => 'CREATE TABLE diff_implements(contract INTEGER NOT NULL REFERENCES changed_methods(method), implementation INTEGER NOT NULL REFERENCES methods(id), PRIMARY KEY(contract, implementation)) WITHOUT ROWID',
     ];
     private const INDEXES = [
         'outgoing' => 'CREATE INDEX outgoing ON calls(src, dst)',
@@ -230,7 +234,7 @@ final class SqliteWriter
     private function populate(PDO $db, ?CallGraph $graph, ProjectIndex $index, ComposerVendors $vendors, string $projectRoot, array $apps, bool $incremental): int
     {
         if ($incremental) {
-            $db->exec('DELETE FROM async; DELETE FROM excluded; DELETE FROM entries; DELETE FROM apps');
+            $db->exec('DELETE FROM async; DELETE FROM excluded; DELETE FROM entries; DELETE FROM apps; DELETE FROM diff_implements; DELETE FROM changed_methods; DELETE FROM branch_diff');
         } else {
             $db->exec(implode(';', self::TABLES));
             $db->exec('PRAGMA application_id = ' . self::APPLICATION_ID . '; PRAGMA user_version = ' . self::SCHEMA_VERSION);
@@ -240,6 +244,30 @@ final class SqliteWriter
         $relative = static fn (string $path): string => str_starts_with($path, $projectPrefix) ? substr($path, strlen($projectPrefix)) : $path;
         $nodes = $graph?->nodes ?? $index->methods;
         [$ids, $removed] = $this->writeMethods($db, $nodes, $relative, $incremental);
+
+        $diff = (new BranchDiff($projectRoot))->capture($nodes);
+        $db->prepare('INSERT INTO branch_diff VALUES (?, ?, ?, ?)')->execute([$diff['status'], $diff['baseRef'], $diff['base'], $diff['removed']]);
+        $insertChanged = $db->prepare('INSERT INTO changed_methods VALUES (?)');
+        $contracts = [];
+
+        foreach ($diff['methods'] as $name) {
+            $insertChanged->execute([$ids[$name]]);
+            $method = $nodes[$name];
+
+            if ($method->abstract && $method->className !== null) {
+                $contracts[] = $method;
+            }
+        }
+
+        $insertImplementation = $db->prepare('INSERT INTO diff_implements VALUES (?, ?)');
+
+        foreach ($index->contractImplementations($contracts, $vendors) as $contract => $implementations) {
+            foreach ($implementations as $implementation => $_) {
+                if (isset($ids[$implementation])) {
+                    $insertImplementation->execute([$ids[$contract], $ids[$implementation]]);
+                }
+            }
+        }
 
         $insertCall = $db->prepare('INSERT INTO calls VALUES (?, ?, ?, ?, ?, ?)');
         $deleteCalls = $incremental ? $db->prepare('DELETE FROM calls WHERE src = ?') : null;

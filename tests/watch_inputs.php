@@ -85,6 +85,9 @@ try {
     expectSame(true, $base, $watch->fingerprint(), 'Returning to an unchanged branch must restore the initial fingerprint');
     git($root, 'switch', '-q', '--detach', 'feature');
     expectSame(true, $feature, $watch->fingerprint(), 'Detached HEAD must retain the selected commit identity');
+    git($root, 'update-ref', 'refs/remotes/origin/main', 'feature');
+    expectSame(false, $feature, $watch->fingerprint(), 'Moving the comparison base must invalidate the fingerprint');
+    git($root, 'update-ref', '-d', 'refs/remotes/origin/main');
 
     file_put_contents($source, '<?php function source() { return 3; }');
     $dirty = $watch->fingerprint();
@@ -123,7 +126,7 @@ BASH);
         $watch->fingerprint();
         throw new LogicException('A scan that changed HEAD must be rejected');
     } catch (RuntimeException $error) {
-        expectSame(true, 'Git HEAD changed while checking graph inputs.', $error->getMessage(), 'The checkout must invalidate the ongoing scan');
+        expectSame(true, 'Git references changed while checking graph inputs.', $error->getMessage(), 'The checkout must invalidate the ongoing scan');
     } finally {
         putenv("PATH=$path");
         putenv('PCG_WATCH_ROOT');

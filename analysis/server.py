@@ -119,23 +119,30 @@ class Handler(BaseHTTPRequestHandler):
             return 404, {"error": "Неизвестный запрос."}
 
         fields = parse_qs(url.query, keep_blank_values=True, strict_parsing=True, max_num_fields=7, errors="strict")
-        if fields.keys() - {"action", "target", "depth", "app", "vendor", "start", "targetName"}:
+        if fields.keys() - {"action", "target", "depth", "app", "vendor", "start", "targetName", "component", "diffMethod"}:
             raise ValueError("Unknown field")
         if any(len(values) != 1 or len(values[0]) > 500 for values in fields.values()):
             raise ValueError("Repeated or oversized field")
         params = {key: values[0] for key, values in fields.items()}
         action = params.get("action", "")
-        if action not in {"entries", "path", "neighbors", "overview"}:
+        if action not in {"entries", "path", "neighbors", "overview", "diff"}:
             raise ValueError("Unknown action")
         if (action == "path") != ("start" in params):
             raise ValueError("Invalid start")
+        depth = number(params.get("depth", ""), 0, 32)
+        vendor = number(params.get("vendor", "1"), 0, 1) == 1
+        app = params.get("app", "")
+        if action == "diff":
+            if params.keys() & {"target", "targetName"}:
+                raise ValueError("Invalid target")
+            component = number(params.get("component", "0"), 0, 2_000)
+            return 200, self.server.snapshot.get().diff(depth, app, vendor, component, params.get("diffMethod", ""))
+        if params.keys() & {"component", "diffMethod"}:
+            raise ValueError("Unexpected diff parameter")
 
         max_id = (1 << 63) - 1
         target = number(params.get("target", ""), 1, max_id)
         start = number(params["start"], 1, max_id) if action == "path" else None
-        depth = number(params.get("depth", ""), 0, 32)
-        vendor = number(params.get("vendor", "1"), 0, 1) == 1
-        app = params.get("app", "")
         graph = self.server.snapshot.get()
         name = params.get("targetName", "")
         if name and graph.method_name(target) != name:

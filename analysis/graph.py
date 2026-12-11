@@ -41,6 +41,11 @@ class Graph:
         self.excluded = defaultdict(set)
         self.unavailable = defaultdict(set)
         self.vendors = set()
+        self.branch_diff = dict(status="old-index", baseRef="", base="", removed=0)
+        self.changed_methods = []
+        self.implementations = defaultdict(list)
+        self._count_scope = None
+        self._node_counts = {}
 
         for method, name, file, line, vendor, infra in cursor.execute(
             "SELECT id, name, file, line, vendor, infra FROM methods"
@@ -67,6 +72,19 @@ class Graph:
             self.excluded[app].add((src, dst, intern(file), line))
         for app, method in cursor.execute("SELECT app, method FROM unavailable"):
             self.unavailable[app].add(method)
+
+        if cursor.execute("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'diff_implements'").fetchone():
+            status, ref, base, removed = cursor.execute("SELECT status, base_ref, base, removed FROM branch_diff").fetchone()
+            self.branch_diff = dict(status=status, baseRef=ref, base=base, removed=removed)
+            self.changed_methods = [method for method, in cursor.execute(
+                "SELECT m.id FROM changed_methods c JOIN methods m ON m.id = c.method ORDER BY m.name"
+            )]
+            for contract, implementation in cursor.execute(
+                "SELECT contract, implementation FROM diff_implements ORDER BY contract, implementation"
+            ):
+                if implementation not in self.graph or contract not in self.graph:
+                    raise ValueError("Implementation references an unknown method")
+                self.implementations[contract].append(implementation)
 
         if not self.apps and not self.entries:
             self.entries[""] = {
@@ -129,6 +147,93 @@ class Graph:
             result.update(entries=entries, highlighted=self._highlight(entries, first_edges, edges, target, primary, depth))
         return result
 
+    def diff(self, depth: int, app: str, vendor: bool, component: int, diff_method: str = "") -> dict:
+        if app and app not in self.apps:
+            raise LookupError("Приложение отсутствует в индексе.")
+        hidden = self.unavailable.get(app, ()) if app else ()
+        seeds = [method for method in self.changed_methods if method not in hidden and (vendor or method not in self.vendors)]
+        info = dict(self.branch_diff, count=len(seeds), components=[], selected=0, method=None, catalogTruncated=False)
+        if not seeds:
+            return self._slice(None, [], [], False, False) | dict(entries=[], highlighted=[], changed=[], diff=info)
+
+        scope = (app, vendor, hidden)
+        requested = next((seed for seed in seeds if self.method_name(seed) == diff_method), None) if diff_method else None
+        changed_seeds = seeds[:OVERVIEW_LIMIT[0]]
+        if requested is not None and requested not in changed_seeds:
+            changed_seeds[-1] = requested
+        catalog_nodes, catalog_edges, catalog_truncated = self._diff_callers(changed_seeds, depth, scope)
+        graph = nx.Graph()
+        graph.add_nodes_from(catalog_nodes)
+        graph.add_edges_from((edge.src, edge.dst) for edge in catalog_edges)
+        groups = list(nx.connected_components(graph))
+        owner = {method: index for index, group in enumerate(groups) for method in group}
+        changed = defaultdict(list)
+        for seed in changed_seeds:
+            changed[owner[seed]].append(seed)
+        order = sorted(changed, key=lambda group: (-len(changed[group]), self.method_name(changed[group][0])))
+        if requested is not None:
+            info["selected"] = order.index(owner[requested])
+        elif component < len(order):
+            info["selected"] = component
+        focus = requested if requested is not None else changed[order[info["selected"]]][0]
+        info["method"] = self.method_name(focus)
+        info["catalogTruncated"] = catalog_truncated or len(seeds) > len(changed_seeds)
+        for group in order:
+            members = [self.method_name(method) for method in changed[group]]
+            info["components"].append(dict(name=members[0], changed=len(members), nodes=len(groups[group]), methods=members))
+
+        # A large branch-wide catalog must not consume the selected method's caller budget.
+        distance, edges, truncated = self._diff_callers([focus], depth, scope)
+        count_scope = (depth, app, vendor)
+        if self._count_scope != count_scope:
+            self._node_counts.clear()
+            self._count_scope = count_scope
+        self._node_counts[focus] = self._visual_node_count(distance, edges)
+        for seed in changed_seeds:
+            if seed not in self._node_counts:
+                nodes, links, _ = self._diff_callers([seed], depth, scope)
+                self._node_counts[seed] = self._visual_node_count(nodes, links)
+        info["nodeCounts"] = {self.method_name(seed): self._node_counts[seed] for seed in changed_seeds}
+        result = self._slice(focus, distance, edges, True, truncated)
+        return result | dict(
+            entries=self._entries_within(distance, app),
+            highlighted=list(range(len(edges))),
+            changed=[self.method_name(method) for method in seeds if method in distance],
+            diff=info,
+        )
+
+    @staticmethod
+    def _visual_node_count(nodes, edges):
+        # The 3D view inserts one queue node per route, queue and handler.
+        routes = {(edge.route, edge.queue, edge.dst) for edge in edges if edge.kind == "async"}
+        return len(nodes) + len(routes)
+
+    def _diff_callers(self, roots, depth, scope):
+        _, vendor, hidden = scope
+        node_limit, edge_limit = OVERVIEW_LIMIT
+        targets = dict.fromkeys(roots)
+        relations = []
+        limited = False
+        for contract in roots:
+            for method in self.implementations.get(contract, ()):
+                if method in hidden or (not vendor and method in self.vendors):
+                    continue
+                if (method not in targets and len(targets) == node_limit) or len(relations) == edge_limit:
+                    limited = True
+                    continue
+                targets[method] = None
+                declaration = self.graph.nodes[method]
+                relations.append(Edge(method, contract, declaration["file"], declaration["line"], "structural", 0, "implements"))
+
+        remaining_edges = edge_limit - len(relations)
+        if remaining_edges:
+            distance, incoming, truncated = self._walk_from(
+                list(targets), depth, scope, reverse=True, limits=(node_limit, remaining_edges)
+            )
+        else:
+            distance, incoming, truncated = dict.fromkeys(targets, 0), {}, True
+        return distance, [*incoming, *relations], truncated or limited
+
     def _incident(self, batch, reverse, scope):
         app, vendor, hidden = scope
         adjacency = self.graph.pred if reverse else self.graph.succ
@@ -146,12 +251,15 @@ class Graph:
                         yield edge
 
     def _walk(self, target, depth, scope, *, reverse, stop=None, limits=None):
-        ids = {target: 0}
-        frontier = [target]
+        return self._walk_from([target], depth, scope, reverse=reverse, stop=stop, limits=limits)
+
+    def _walk_from(self, targets, depth, scope, *, reverse, stop=None, limits=None):
+        ids = dict.fromkeys(targets, 0)
+        frontier = targets
         edges = {}
         node_limit, edge_limit = limits or (WALK_LIMIT, None)
         endpoint = 0 if reverse else 1
-        if stop == target:
+        if stop in ids:
             return ids, edges, False
 
         # Match the PHP traversal's order when an equal-distance path or a cap needs a tie-break.
@@ -211,10 +319,10 @@ class Graph:
 
     @staticmethod
     def _highlight(entries, incoming, edges, target, to_target, depth):
-        if not entries:
+        sources = {entry["id"] for entry in entries}
+        if not sources:
             return []
         routes = nx.DiGraph()
-        sources = {entry["id"] for entry in entries}
         routes.add_nodes_from(sources)
         routes.add_edges_from((edge.src, edge.dst) for edge in incoming if edge.src != target)
         from_entry = {
@@ -229,7 +337,7 @@ class Graph:
 
     def _slice(self, target, ids, edges, found, truncated):
         return {
-            "target": self.method_name(target),
+            "target": self.method_name(target) if target is not None else "",
             "methods": [self.graph.nodes[method] for method in ids],
             "edges": [edge._asdict() for edge in edges],
             "found": found,

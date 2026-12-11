@@ -1,3 +1,28 @@
+# PHP Call Graph 0.4.0
+
+- **Изменения ветки** lists changed PHP methods and named functions by class and
+  shows the size of each method's caller graph. The comparison includes committed
+  and working-tree changes since the merge base. Disconnected changes are
+  available in the same menu.
+- The graph follows incoming calls to the selected method. For an interface or
+  abstract method it also includes implementations and their callers. The selected
+  method is red, other changed declarations are gold, and pink links connect
+  implementations to their contracts.
+- The branch diff opens in free layout. The collapsible graph legend explains
+  the visible node and edge colors and the mouse and keyboard controls.
+- The PhpStorm tool window follows the method at the caret, supports pinning
+  the graph and opens a declaration on double-click. Hiding the window releases
+  the embedded browser. [Plugin installation](phpstorm-plugin/README.md#install).
+
+### Upgrading from 0.3.0
+
+The branch diff requires the updated NetworkX service and a SQLite index built
+with access to the project's Git history. With the Docker quick-start configuration,
+the commands are `docker compose up -d --build web` and `pcg --no-run`.
+Reloading the explorer opens the updated index.
+
+[Branch changes](README.md#branch-changes) · [Изменения ветки](README.ru.md#изменения-ветки)
+
 # PHP Call Graph 0.3.0
 
 The watcher updates a single SQLite graph after file edits or Git branch changes.

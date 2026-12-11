@@ -57,6 +57,8 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.get("/health")[0], 503)
         self.publish("Project\\Example::run")
         self.assertEqual(self.get("/health"), (200, {"status": "ok"}))
+        status, diff = self.get("/query?action=diff&depth=8&component=0&" + urlencode({"diffMethod": "Project\\Example::run"}))
+        self.assertEqual((status, diff["found"], diff["diff"]["status"]), (200, False, "old-index"))
         query = "/query?action=overview&depth=8&target=1"
         self.assertEqual(self.get(query)[1]["target"], "Project\\Example::run")
         first = self.snapshot.current
@@ -84,6 +86,10 @@ class ServerTest(unittest.TestCase):
             "/query?action=path&depth=8&target=1",
             "/query?action=overview&depth=8&target=1&target=2",
             "/query?action=overview&depth=8&target=9223372036854775808",
+            "/query?action=diff&depth=8&target=1",
+            "/query?action=diff&depth=8&component=-1",
+            "/query?action=diff&depth=8&diffMethod=one&diffMethod=two",
+            "/query?action=overview&depth=8&target=1&diffMethod=other",
         ]:
             with self.subTest(path=path):
                 self.assertEqual(self.get(path)[0], 400)
