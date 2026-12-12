@@ -19,6 +19,7 @@ use PhpCallGraph\Output\JsonRenderer;
 use PhpCallGraph\Output\SqliteWriter;
 use PhpCallGraph\Symfony\CompiledContainer;
 use PhpCallGraph\Symfony\ContainerMapLoader;
+use PhpCallGraph\Trace\TraceReader;
 use Symfony\Component\Console\Formatter\OutputFormatter;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Input\ArgvInput;
@@ -78,6 +79,10 @@ final class AnalyzeCommand extends Command
             return $this->build($input, $output);
         } catch (WatchStopped $error) {
             return 128 + $error->getCode();
+        } catch (ProjectChanged $error) {
+            $output->writeln('<error>' . OutputFormatter::escape($error->getMessage()) . '</error>');
+
+            return Command::FAILURE;
         } finally {
             if ($cycleCollectionEnabled) {
                 gc_enable();
@@ -319,7 +324,12 @@ final class AnalyzeCommand extends Command
                 return Command::INVALID;
             }
         }
-        $storedEvidence = self::storedEvidence($evidenceDirectory, $saveEvidence);
+        foreach ($traces as $trace) {
+            if (TraceReader::evidenceVersion($trace) === 1) {
+                $output->writeln('Importing legacy evidence without source hashes: ' . $trace, OutputInterface::OUTPUT_RAW);
+            }
+        }
+        $storedEvidence = self::storedEvidence($evidenceDirectory, $saveEvidence, $output, $traces);
         $explicitTraces = $traces;
         if ($storedEvidence !== []) {
             if (self::matchesAnyPath($out, $storedEvidence)) {
@@ -357,6 +367,7 @@ final class AnalyzeCommand extends Command
         $deferCycleCollection = $sqlite && !$run && $indexVendorDepth <= 1;
         $watcher = null;
         $writer = null;
+        $assertGitUnchanged = static function (): void {};
         try {
             if ($watch) {
                 $xml = $containerFile === null ? $appFiles : [$containerFile];
@@ -393,6 +404,14 @@ final class AnalyzeCommand extends Command
                 $progress = static function (string $event, array $context = []) use ($watcher, $report): void {
                     $watcher->checkpoint();
                     $report($event, $context);
+                };
+            } elseif ($sqlite || $run || $saveEvidence !== null) {
+                $gitInputs = new WatchInputs($projectRoot, $includeTests, $vendorDir, [], $out);
+                $gitState = $gitInputs->gitState();
+                $assertGitUnchanged = static function () use ($gitInputs, $gitState): void {
+                    if ($gitInputs->gitState() !== $gitState) {
+                        throw new ProjectChanged('Git references changed during analysis. Restart the build for the current checkout.');
+                    }
                 };
             }
 
@@ -454,7 +473,8 @@ final class AnalyzeCommand extends Command
             }
         }
         if ($suiteRun) {
-            $publish = function () use ($writer, $evidenceDirectory, $out, $explicitTraces, $asyncMap, $traceRoot, $index, $projectRoot, $vendors, $apps, $output, $progress, $diagnose): void {
+            $publish = function () use ($writer, $evidenceDirectory, $out, $explicitTraces, $asyncMap, $traceRoot, $index, $projectRoot, $vendors, $apps, $output, $progress, $diagnose, $assertGitUnchanged): void {
+                $assertGitUnchanged();
                 $stored = self::storedEvidence($evidenceDirectory, null);
                 if (self::matchesAnyPath($out, $stored)) {
                     throw new \RuntimeException('--out must use a path distinct from all inputs.');
@@ -463,11 +483,11 @@ final class AnalyzeCommand extends Command
                 $progress('message', ['message' => 'Building adjacency lists']);
                 $graph = (new CallGraphBuilder())->build($index, $fresh, $asyncMap, $traceRoot, $projectRoot, storedEvidence: $stored);
                 $progress('message', ['message' => 'Writing SQLite graph and application metadata']);
-                self::writeSqlite($writer, $out, $graph, $index, $vendors, $projectRoot, $apps, $output, $diagnose);
+                self::writeSqlite($writer, $out, $graph, $index, $vendors, $projectRoot, $apps, $output, $diagnose, $assertGitUnchanged);
             };
 
             try {
-                return (new SuiteRunner())->run($tests, $projectRoot, $out, $index, $output, $publish);
+                return (new SuiteRunner())->run($tests, $projectRoot, $out, $index, $output, $publish, $assertGitUnchanged);
             } catch (\RuntimeException|\InvalidArgumentException $error) {
                 $output->writeln('<error>' . OutputFormatter::escape($error->getMessage()) . '</error>');
 
@@ -478,6 +498,7 @@ final class AnalyzeCommand extends Command
         $traceRun = null;
         try {
             if ($run) {
+                $assertGitUnchanged();
                 $progress('message', ['message' => 'Running tests with Xdebug']);
                 $traceRun = new TestTraceRun();
                 $status = $traceRun->run($command, $projectRoot);
@@ -493,6 +514,7 @@ final class AnalyzeCommand extends Command
                     return Command::FAILURE;
                 }
                 $traces = array_merge($traces, $generated);
+                $assertGitUnchanged();
             }
 
             if ($evidenceDirectory !== null && $saveEvidence !== null
@@ -513,7 +535,7 @@ final class AnalyzeCommand extends Command
                 $progress('message', ['message' => 'Building adjacency lists']);
                 $graph = (new CallGraphBuilder())->build(
                     $index, $traces, $asyncMap, $traceRoot, $projectRoot, $saveEvidence, $sqlite ? [] : ($container?->asyncEdges($index) ?? []),
-                    $storedEvidence,
+                    $storedEvidence, $assertGitUnchanged,
                 );
             }
         } finally {
@@ -534,7 +556,7 @@ final class AnalyzeCommand extends Command
         if ($sqlite) {
             $progress('message', ['message' => 'Writing SQLite graph and application metadata']);
             try {
-                $beforePublish = $watcher === null ? null : static function () use ($watcher, $indexer): void {
+                $beforePublish = $watcher === null ? $assertGitUnchanged : static function () use ($watcher, $indexer): void {
                     $watcher->beforePublish();
                     $indexer->commitState();
                     $watcher->checkpoint();
@@ -562,6 +584,8 @@ final class AnalyzeCommand extends Command
 
             return Command::FAILURE;
         }
+
+        $assertGitUnchanged();
 
         if (@file_put_contents($out, $rendered) !== strlen($rendered)) {
             $output->writeln('<error>Cannot write the complete graph to the output file.</error>');
@@ -608,8 +632,11 @@ final class AnalyzeCommand extends Command
         }
     }
 
-    /** @return list<string> */
-    private static function storedEvidence(?string $directory, ?string $excluded): array
+    /**
+     * @param list<string> $explicit
+     * @return list<string>
+     */
+    private static function storedEvidence(?string $directory, ?string $excluded, ?OutputInterface $output = null, array $explicit = []): array
     {
         if ($directory === null || !is_dir($directory)) {
             return [];
@@ -625,10 +652,19 @@ final class AnalyzeCommand extends Command
         $aliases = $excluded === null ? [] : [$excluded];
         $stored = [];
         foreach ($paths as $path) {
-            if (!self::matchesAnyPath($path, $aliases)) {
-                $stored[] = $path;
-                $aliases[] = $path;
+            if (self::matchesAnyPath($path, $aliases)) {
+                continue;
             }
+            $aliases[] = $path;
+
+            if (TraceReader::evidenceVersion($path) === 1) {
+                if ($output !== null && !self::matchesAnyPath($path, $explicit)) {
+                    $output->writeln('Skipping legacy evidence without source hashes. Run the tests again: ' . $path, OutputInterface::OUTPUT_RAW);
+                }
+                continue;
+            }
+
+            $stored[] = $path;
         }
 
         return $stored;

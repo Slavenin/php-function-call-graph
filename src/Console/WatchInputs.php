@@ -96,7 +96,7 @@ final class WatchInputs
     }
 
     /** @return array{?string, ?string, ?array{string, string}} */
-    private function gitState(): array
+    public function gitState(): array
     {
         return [
             $this->git(['symbolic-ref', '--quiet', 'HEAD']),

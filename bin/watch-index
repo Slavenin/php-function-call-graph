@@ -105,21 +105,35 @@ fingerprint()
 
 printf 'Watching project inputs. Press Ctrl-C to stop.\n'
 previous=
+failed=
+retry_wait=1
 while true; do
+    delay=$interval
     if current=$(fingerprint | sha256sum) && [[ $current != "$previous" ]]; then
-        previous=$current
+        if [[ $current != "$failed" ]]; then
+            retry_wait=1
+        fi
         PHP_CALL_GRAPH_WATCH_WORKER=1 "${worker[@]}" &
         child=$!
         wait "$child"
         status=$?
         child=
-        if [[ $status != 75 ]]; then
+        if [[ $status == 0 ]]; then
+            previous=$current
+            failed=
             continue
         fi
-        previous=
+        failed=$current
+        if [[ $status != 75 ]]; then
+            if (( retry_wait > interval )); then
+                delay=$retry_wait
+            fi
+            printf 'Indexing exited with status %s. Retrying in %s s.\n' "$status" "$delay" >&2
+            retry_wait=$((retry_wait < 30 ? retry_wait * 2 : 60))
+        fi
     fi
 
-    sleep "$interval" &
+    sleep "$delay" &
     child=$!
     wait "$child"
     child=

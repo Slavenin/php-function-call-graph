@@ -173,9 +173,15 @@ function listChangedMethods(groups, nodeCounts) {
 
 function showDiff(info, truncated) {
   component = info.selected;
-  diffMethod = info.method;
+  const missingMethod = info.missingMethod;
+  diffMethod = info.method ?? missingMethod ?? null;
   listChangedMethods(info.components, info.nodeCounts);
   const methodCount = components.options.length;
+  if (missingMethod && methodCount) {
+    const placeholder = new Option("Выберите изменённый метод", "");
+    placeholder.disabled = true;
+    components.add(placeholder, 0);
+  }
   if (methodCount > 1) {
     // Keep the last group above the PhpStorm status bar when the native menu opens downwards.
     for (let index = 0; index < 2; index++) {
@@ -184,8 +190,8 @@ function showDiff(info, truncated) {
       components.add(padding);
     }
   }
-  const group = info.components[component];
-  components.value = diffMethod ?? "";
+  const group = info.method ? info.components[component] : null;
+  components.value = info.method ?? "";
   components.hidden = !methodCount;
   const summary = [];
   if (info.base) summary.push(`${info.baseRef} (${info.base.slice(0, 9)})`);
@@ -195,16 +201,18 @@ function showDiff(info, truncated) {
   if (truncated) summary.push("Достигнут предел обхода");
   else if (info.catalogTruncated) summary.push("Состав групп ограничен обходом");
   $("diff-summary").textContent = summary.join(" · ");
-  if (!info.components.length) {
+  if (!info.method) {
     $("empty").textContent = {
       "old-index": "Пересоберите SQLite-индекс, чтобы добавить сведения об изменениях ветки.",
       "no-base": "Нет общей базы с master или main. Проверьте Git и пересоберите индекс.",
       unavailable: "Не удалось прочитать Git diff при сборке индекса.",
-    }[info.status] ?? "В выбранном графе нет изменённых методов.";
+    }[info.status] ?? (missingMethod
+      ? "Метод " + missingMethod + " отсутствует среди изменений для выбранных фильтров."
+      : "В выбранном графе нет изменённых методов.");
   }
 }
 
-async function showGraph() {
+async function showGraph({ suggestCurrent = false } = {}) {
   clearGraph();
   status();
   if (!diffMode && target === null) return;
@@ -234,19 +242,28 @@ async function showGraph() {
   };
   remember();
   graphController = new AbortController();
+  const { signal } = graphController;
   $("empty").hidden = true;
   setLoading(stage, "graph-loading", true);
 
   try {
     const query = diffMode ? { component } : { target: target.id, targetName: target.name };
     if (diffMode && diffMethod) query.diffMethod = diffMethod;
-    const response = await request(diffMode ? "diff" : "overview", { ...selectedScope, ...query, depth, view: "3d" }, graphController.signal);
-    if (diffMode && response.headers.get("Content-Type")?.startsWith("application/json")) {
-      const { diff, truncated } = await response.json();
-      if (graphRevision !== current) return;
+    const loadGraph = () => request(diffMode ? "diff" : "overview", { ...selectedScope, ...query, depth, view: "3d" }, signal);
+    const isDiffJson = response => diffMode && response.headers.get("Content-Type")?.startsWith("application/json");
+    let response = await loadGraph();
+    let emptyDiff = isDiffJson(response) ? await response.json() : null;
+    if (graphRevision !== current) return;
+    if (suggestCurrent && emptyDiff?.diff.missingMethod && emptyDiff.diff.components.length) {
+      delete query.diffMethod;
+      response = await loadGraph();
+      emptyDiff = isDiffJson(response) ? await response.json() : null;
+    }
+    if (graphRevision !== current) return;
+    if (emptyDiff) {
       setLoading(stage, "graph-loading", false);
       $("empty").hidden = false;
-      showDiff(diff, truncated);
+      showDiff(emptyDiff.diff, emptyDiff.truncated);
       remember();
       return;
     }
@@ -368,7 +385,7 @@ diffToggle.addEventListener("click", () => {
     if (focusedMethod) search(focusedMethod, true);
     else search(field.value.trim());
   }
-  showGraph();
+  showGraph({ suggestCurrent: diffMode });
 });
 components.addEventListener("change", () => {
   const option = components.selectedOptions[0];
@@ -431,7 +448,7 @@ async function init() {
       diffMethod = link.get("diffMethod") ?? (link.has("component") ? null : focusedMethod);
       const requestedComponent = Number(link.get("component"));
       if (Number.isInteger(requestedComponent) && requestedComponent >= 0 && requestedComponent <= 2000) component = requestedComponent;
-      showGraph();
+      showGraph({ suggestCurrent: !link.has("diffMethod") });
     } else if (q) search(q, true, suggestApp);
   } catch (error) {
     showError(error.message);

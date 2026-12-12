@@ -5,6 +5,7 @@ declare(strict_types=1);
 use PhpCallGraph\Analysis\MethodInfo;
 use PhpCallGraph\Graph\GraphEdge;
 use PhpCallGraph\Graph\GraphSlice;
+use PhpCallGraph\Output\HtmlRenderer;
 use PhpCallGraph\Output\Html3dRenderer;
 
 require dirname(__DIR__) . '/vendor/autoload.php';
@@ -33,7 +34,11 @@ $edges = [
 ];
 
 $renderer = new Html3dRenderer();
-$html = $renderer->render(new GraphSlice('Consumer::handle', $nodes, $edges));
+$slice = new GraphSlice('Consumer::handle', $nodes, $edges);
+$html = $renderer->render($slice);
+expect(!str_contains($html, '<script src='), 'The CLI 3D export has no external script references.');
+expect(str_contains($html, file_get_contents(__DIR__ . '/../public/assets/3d-force-graph-1.80.3.min.js')),
+    'The CLI 3D export embeds the bundled distribution.');
 expect(!str_contains($html, '</script><img'), 'Unsafe route names remain data inside the HTML.');
 expect(preg_match('/^const data = (.*?);$/ms', $html, $embedded) === 1, 'The template embeds the graph.');
 $graph = json_decode($embedded[1], true, flags: JSON_THROW_ON_ERROR);
@@ -65,5 +70,17 @@ expect(preg_match('/^const overview = (.*);$/m', $html, $embedded) === 1
     && json_decode($embedded[1], true, flags: JSON_THROW_ON_ERROR) === $overview, 'Both entry routes and the limit reach the browser.');
 expect(preg_match('/^const data = (.*?);$/ms', $html, $embedded) === 1
     && json_decode($embedded[1], true, flags: JSON_THROW_ON_ERROR) === $graph, 'The overview keeps the surrounding gray calls and all original call-site details.');
+
+$webHtml = $renderer->render($slice, 'overview', $overview, web: true);
+expect(preg_match_all('/<script src="([^"]+)"><\/script>/', $webHtml, $scripts) === 1
+    && $scripts[1] === ['graph-script.php?file=3d-force-graph-1.80.3.min.js'], 'The explorer refers to a local versioned library.');
+expect(strlen($webHtml) < strlen($html), 'Explorer responses leave the bundle in the browser cache.');
+
+$twoDimensional = (new HtmlRenderer())->render($slice);
+expect(!str_contains($twoDimensional, '<script src='), 'The CLI 2D export has no external script references.');
+foreach (['cytoscape-3.35.0.min.js', 'dagre-0.8.5.min.js', 'cytoscape-dagre-2.5.0.js'] as $file) {
+    expect(str_contains($twoDimensional, file_get_contents(__DIR__ . '/../public/assets/' . $file)),
+        'The CLI 2D export embeds ' . $file . '.');
+}
 
 echo "3D graph checks passed.\n";

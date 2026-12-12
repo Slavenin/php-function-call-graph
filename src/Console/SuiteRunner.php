@@ -52,6 +52,7 @@ final class SuiteRunner
     /**
      * @param array<string, mixed> $tests
      * @param callable(): void $publish
+     * @param callable(): void $assertGitUnchanged
      */
     public function run(
         array $tests,
@@ -60,6 +61,7 @@ final class SuiteRunner
         ProjectIndex $index,
         OutputInterface $output,
         callable $publish,
+        callable $assertGitUnchanged,
     ): int {
         $suites = TestSuites::resolve($tests, $projectRoot);
         $evidence = $out . '.evidence';
@@ -79,12 +81,15 @@ final class SuiteRunner
             $changedOnly = $tests['changed_only'] ?? false;
             $digest = $changedOnly ? TestSuites::projectDigest($index, $tests, $projectRoot) : '';
             $pending = [];
+            $reader = new TraceReader();
             foreach ($suites as $file => $suite) {
                 $fingerprint = $changedOnly ? TestSuites::fingerprint($suite, $projectRoot, $digest) : '';
                 $snapshot = $evidence . '/' . $file;
                 $marker = $state . '/' . $file . '.sha256';
-                if ($changedOnly && is_file($marker) && self::isSnapshot($snapshot)
-                    && @file_get_contents($marker) === self::snapshotMarker($snapshot, $fingerprint)) {
+                $saved = $changedOnly && is_file($marker) ? @file_get_contents($marker) : false;
+
+                if ($saved !== false && str_starts_with($saved, $fingerprint . ' ')
+                    && $reader->hasCurrentSources($snapshot) && $saved === self::snapshotMarker($snapshot, $fingerprint)) {
                     $output->writeln('Reuse traces for ' . $file, OutputInterface::OUTPUT_RAW);
                     continue;
                 }
@@ -95,6 +100,7 @@ final class SuiteRunner
                 }
                 $pending[$file] = [$suite, $snapshot, $marker, $fingerprint];
             }
+            $assertGitUnchanged();
             $removed = [];
             foreach (new \FilesystemIterator($state) as $entry) {
                 if (!$entry->isFile() || !str_ends_with($entry->getFilename(), '.pcg.sha256')) {
@@ -111,7 +117,7 @@ final class SuiteRunner
             if ($pending === []) {
                 $publish();
             } else {
-                $result = $this->runPending($pending, $tests, $projectRoot, $index, $output, $publish);
+                $result = $this->runPending($pending, $tests, $projectRoot, $index, $output, $publish, $assertGitUnchanged);
             }
             foreach ($result === 0 ? $removed : [] as $marker) {
                 self::removeSnapshot($marker . '.previous');
@@ -130,6 +136,7 @@ final class SuiteRunner
      * @param array<string, array{array<string,mixed>, string, string, string}> $pending
      * @param array<string, mixed> $tests
      * @param callable(): void $publish
+     * @param callable(): void $assertGitUnchanged
      */
     private function runPending(
         array $pending,
@@ -138,6 +145,7 @@ final class SuiteRunner
         ProjectIndex $index,
         OutputInterface $output,
         callable $publish,
+        callable $assertGitUnchanged,
     ): int {
         $active = [];
         $partial = $tests['partial'] ?? false;
@@ -172,6 +180,7 @@ final class SuiteRunner
             if ($result !== 0) {
                 return $result;
             }
+            $assertGitUnchanged();
             foreach ($pending as [, $snapshot, $marker]) {
                 self::archiveSnapshot($snapshot, $marker . '.previous');
                 self::writeMarker($marker, 'pending');
@@ -205,6 +214,7 @@ final class SuiteRunner
                     if ($status === null) {
                         continue;
                     }
+                    $assertGitUnchanged();
                     try {
                         if ($status !== 0) {
                             $message = $status === 124 ? 'Trace run timed out.' : sprintf('Test command exited with status %d.', $status);
@@ -214,11 +224,13 @@ final class SuiteRunner
                         if ($traces === []) {
                             throw new \RuntimeException('No Xdebug traces were produced.');
                         }
-                        $builder->compactTraces($traces, $symbols, $suite['trace_root'], $projectRoot, $snapshot);
+                        $builder->compactTraces($traces, $symbols, $suite['trace_root'], $projectRoot, $snapshot, $assertGitUnchanged);
                         self::writeMarker($marker, self::snapshotMarker($snapshot, $fingerprint));
                         self::removeSnapshot($marker . '.previous');
                         ++$completed;
                         $output->writeln('Saved traces for ' . $name, OutputInterface::OUTPUT_RAW);
+                    } catch (ProjectChanged $error) {
+                        throw $error;
                     } catch (\RuntimeException|\JsonException $error) {
                         self::removeSnapshot($snapshot);
                         $output->writeln($name . ' failed. ' . $error->getMessage(), OutputInterface::OUTPUT_RAW);
@@ -283,14 +295,7 @@ final class SuiteRunner
 
     private static function isSnapshot(string $path): bool
     {
-        $stream = is_file($path) ? @fopen($path, 'rb') : false;
-        if ($stream === false) {
-            return false;
-        }
-        $header = fgets($stream, strlen(TraceReader::EVIDENCE_HEADER) + 1);
-        fclose($stream);
-
-        return $header === TraceReader::EVIDENCE_HEADER;
+        return TraceReader::evidenceVersion($path) !== null;
     }
 
     private static function removeSnapshot(string $path): void

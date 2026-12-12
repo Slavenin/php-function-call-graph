@@ -154,6 +154,9 @@ is red. Other declarations changed in Git are gold. Shared callers and
 implementation relationships connect changes into groups. The diff view
 requires NetworkX and a SQLite index built with access to Git history.
 The comparison uses local refs and refreshes on index rebuild.
+If the selected method is absent from the diff for the current filters, the
+explorer displays a message and keeps the changed-method menu available when
+there are other matches.
 
 ### Legend and controls
 
@@ -166,6 +169,19 @@ layout, with callers to the left of the target and outgoing calls to its right.
 In **Детали графа**, the slider and the **−** and **+** buttons adjust branch
 spacing in either layout and keep the current camera position. Arrow keys pan the graph. Shift triples the step. Clicking the
 background after typing in a field returns keyboard focus to the graph.
+
+In **Детали графа**, **Группировка** folds visible methods into class or
+namespace nodes. The target, entry points, changed methods and queues
+remain separate. Clicking a group reveals its methods. **Свернуть раскрытые
+группы** folds them again. Group edges retain the original call sites and
+evidence. The graph hides calls within folded groups.
+
+**Только маршрут** keeps highlighted chains that reach the target with the
+current filters. **Все точки входа** opens the entry-point dialog. After
+selection, the button shows the method name and the graph shows all highlighted
+paths from that method to the target. In branch diff, the default shows all
+highlighted callers of the selected method, including callers without a
+registered entry point.
 
 ## CLI reference
 
@@ -230,11 +246,14 @@ recorded in a trace from another filesystem.
 
 ## Output formats
 
-- **`3d`** — the default interactive WebGL view. It loads 3d-force-graph from jsDelivr.
-- **`html`** — the 2D view. It loads Cytoscape.js and Dagre from jsDelivr.
+- **`3d`** — the default interactive WebGL view with 3d-force-graph.
+- **`html`** — the 2D view with Cytoscape.js and Dagre.
 - **`dot`** — Graphviz DOT output, suitable for conversion to SVG with `dot -Tsvg`.
 - **`json`** — the raw graph slice (`nodes` + `edges`), for tooling.
 - **`sqlite`** — the full project index with tables for methods, calls, and entry points. Requires PDO SQLite. The target method is optional.
+
+Both HTML exports include the JavaScript libraries and open offline. The
+explorer serves its bundle locally. See [library versions and licenses](public/assets/README.md).
 
 SQLite indexes all discovered methods. `--depth` applies to the other output formats.
 Each `--app-container=NAME=FILE` argument supplies one application's entry points,
@@ -257,8 +276,9 @@ and the scroll wheel controls zoom. Search accepts a method, route or queue name
 Selecting a node shows its details. **Соседи** expands the selection, **Весь срез**
 shows the entire exported slice, and **К началу** returns to the original target.
 
-The 3D view renders up to 30 FPS during interaction and pauses after 200 ms of
-inactivity. Switching to another browser tab pauses it immediately.
+The 3D scene redraws on changes to the camera, viewport or graph, up to 30 FPS.
+Hovering updates the tooltip without redrawing the scene. Hidden tabs pause
+rendering.
 
 Composer dependencies are hidden by default. **Показать vendor** displays their nodes
 (📦) and edges. The original target stays visible.
@@ -389,9 +409,15 @@ to the SQLite command imports the trace and saves the snapshot in that directory
 Reusing the filename replaces the suite's previous counts. SQLite exports with `--run` save to `run.pcg` in the same directory
 by default. With several suites, `--save-evidence` gives each snapshot a separate
 filename. For a custom test command the syntax is `--run -- php vendor/bin/phpunit`.
-Snapshots contain resolved source paths, so rebuilds require the same project root
-path. Changes to the source or test environment require old snapshots to be
-replaced or removed.
+Snapshots store the resolved path and SHA-256 hash of each call-site file.
+Rebuilds skip observations from files whose contents changed or are unavailable.
+Legacy v1 snapshots have no source hashes and are skipped during automatic import.
+Their suites run again on the next test run. An explicit `--trace` still imports
+legacy snapshots with a warning. Raw traces and legacy snapshots must come from
+the source version being indexed.
+
+If Git HEAD or the comparison base changes during analysis, the CLI aborts
+before publishing new evidence or the SQLite index.
 
 ## How it works
 
@@ -553,7 +579,9 @@ The worker analyzes the files found by its initial scan and reuses their
 content hashes for the cache. It scans and hashes the inputs again before
 publication to catch changes made during the build. A failed build leaves
 the previous graph in place. An active build holds the writer lock for its
-output. The watcher retries if another build holds that lock.
+output. Failed builds retry even when the inputs stay the same. Lock contention
+and input changes use the polling interval. Other failures increase the retry
+delay up to 60 seconds, with the polling interval as a minimum.
 
 The SQLite writer updates a temporary copy of a compatible index. It compares
 outgoing call hashes stored in that database and replaces groups whose targets,

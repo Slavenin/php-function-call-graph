@@ -42,7 +42,7 @@
   </section>
 </aside>
 <main aria-busy="false">
-  <p id="empty">Выберите метод, чтобы открыть граф вызовов.</p>
+  <p id="empty" role="status">Выберите метод, чтобы открыть граф вызовов.</p>
   <p id="search-loading" class="loading" role="status" hidden>Ищем методы…</p>
   <p id="graph-loading" class="loading" role="status" hidden>Загружаем граф…</p>
   <iframe id="frame" title="Трёхмерный граф вызовов" hidden></iframe>

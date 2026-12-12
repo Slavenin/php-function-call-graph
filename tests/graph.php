@@ -25,7 +25,8 @@ function expect(bool $condition, string $message): void
 $trace = tempnam(sys_get_temp_dir(), 'pcg-trace-');
 $routes = tempnam(sys_get_temp_dir(), 'pcg-routes-');
 $evidence = $trace . '.evidence';
-$root = '/checkout';
+$root = $trace . '.checkout';
+$relocated = $trace . '.relocated';
 $remoteRoot = '/container';
 $path = $root . '/Example.php';
 $remote = $remoteRoot . '/Example.php';
@@ -62,6 +63,10 @@ $raw = "Version: 3.5.3\nFile format: 4\nTRACE START [2026-01-01]\n"
     . "TRACE END [2026-01-01]\n";
 
 try {
+    mkdir($root);
+    mkdir($relocated);
+    file_put_contents($path, '<?php class Example {}');
+    copy($path, $relocated . '/Example.php');
     file_put_contents($trace, $raw);
     $rawTraces = [$trace, $trace];
     if (function_exists('gzencode')) {
@@ -114,9 +119,12 @@ try {
 
     $withoutArchive = clone $index;
     unset($withoutArchive->methods['Example::save']);
-    $reloaded = $builder->build($withoutArchive, [$evidence], $routes, $root, '/relocated');
+    $reloaded = $builder->build($withoutArchive, [$evidence], $routes, $root, $relocated);
     expect(!isset($reloaded->nodes['Example::save']), 'Evidence import keeps indexed targets only.');
-    expect($reloaded->in['App\\format()'][0]->file === '/relocated/Example.php' && $reloaded->in['App\\format()'][0]->hits === 2, 'Evidence roundtrip keeps hit count and can relocate paths.');
+    expect($reloaded->in['App\\format()'][0]->file === $relocated . '/Example.php' && $reloaded->in['App\\format()'][0]->hits === 2, 'Evidence roundtrip keeps hit count after mapping to the same source.');
+    unlink($relocated . '/Example.php');
+    $withoutSource = $builder->build($index, [$evidence], $routes, $root, $relocated);
+    expect($withoutSource->in['App\\format()'] === [], 'A missing relocated file cannot contribute runtime evidence.');
     try {
         $builder->build($index, [$trace], saveEvidence: $trace);
         throw new LogicException('Expected an exception when overwriting a raw trace.');
@@ -132,11 +140,13 @@ try {
         expect(str_contains($error->getMessage(), 'complete Xdebug'), 'Report a malformed trace.');
     }
 } finally {
-    foreach ([$trace, $trace . '.gz', $routes, $evidence] as $file) {
+    foreach ([$trace, $trace . '.gz', $routes, $evidence, $path, $relocated . '/Example.php'] as $file) {
         if (is_file($file)) {
             unlink($file);
         }
     }
+    rmdir($relocated);
+    rmdir($root);
 }
 
 $libraries = new CallGraph();

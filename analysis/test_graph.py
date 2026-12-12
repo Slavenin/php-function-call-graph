@@ -74,10 +74,33 @@ class GraphTest(unittest.TestCase):
         self.assertEqual(shared["changed"], ["A::change"])
         self.assertEqual({(edge["src"], edge["dst"]) for edge in shared["edges"]}, {(2, 4), (3, 4)})
         self.assertEqual(fixture.diff(0, "app", False, 0, "A::change")["edges"], [])
-        self.assertEqual(fixture.diff(1, "app", False, 0, "Isolated::run")["target"], "A::change")
+        scoped_catalog = fixture.diff(1, "app", False, 0)["diff"]
+        for absent in ["Isolated::run", "Vendor::run", "Controller::run", "Removed::method"]:
+            with self.subTest(absent=absent):
+                missing = fixture.diff(1, "app", False, 0, absent)
+                self.assertFalse(missing["found"])
+                self.assertEqual(missing["target"], "")
+                self.assertEqual(missing["methods"], [])
+                self.assertEqual(missing["edges"], [])
+                self.assertEqual(missing["diff"]["missingMethod"], absent)
+                self.assertIsNone(missing["diff"]["method"])
+                self.assertEqual(missing["diff"]["components"], scoped_catalog["components"])
+                self.assertEqual(missing["diff"]["nodeCounts"], scoped_catalog["nodeCounts"])
+        self.assertEqual(fixture.diff(1, "", False, 0, "Isolated::run")["target"], "Isolated::run")
         isolated = fixture.diff(1, "", True, 2)
         self.assertEqual(isolated["changed"], ["Isolated::run"])
         self.assertEqual(isolated["edges"], [])
+
+    def test_explicit_diff_method_hidden_in_empty_scope(self):
+        fixture = graph(DIFF_SCHEMA + """
+        INSERT INTO methods VALUES (1, 'Vendor::change', 'vendor/test.php', 1, 1, 0);
+        INSERT INTO changed_methods VALUES (1);
+        """)
+        hidden = fixture.diff(1, "", False, 0, "Vendor::change")
+        self.assertFalse(hidden["found"])
+        self.assertEqual(hidden["diff"]["missingMethod"], "Vendor::change")
+        self.assertEqual(hidden["diff"]["components"], [])
+        self.assertTrue(fixture.diff(1, "", True, 0, "Vendor::change")["found"])
 
     def test_diff_includes_implementation_routes_without_marking_the_methods_as_changed(self):
         fixture = graph(DIFF_SCHEMA + """

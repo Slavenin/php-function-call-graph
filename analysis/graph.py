@@ -154,6 +154,8 @@ class Graph:
         seeds = [method for method in self.changed_methods if method not in hidden and (vendor or method not in self.vendors)]
         info = dict(self.branch_diff, count=len(seeds), components=[], selected=0, method=None, catalogTruncated=False)
         if not seeds:
+            if diff_method:
+                info["missingMethod"] = diff_method
             return self._slice(None, [], [], False, False) | dict(entries=[], highlighted=[], changed=[], diff=info)
 
         scope = (app, vendor, hidden)
@@ -175,25 +177,32 @@ class Graph:
             info["selected"] = order.index(owner[requested])
         elif component < len(order):
             info["selected"] = component
-        focus = requested if requested is not None else changed[order[info["selected"]]][0]
-        info["method"] = self.method_name(focus)
         info["catalogTruncated"] = catalog_truncated or len(seeds) > len(changed_seeds)
         for group in order:
             members = [self.method_name(method) for method in changed[group]]
             info["components"].append(dict(name=members[0], changed=len(members), nodes=len(groups[group]), methods=members))
 
-        # A large branch-wide catalog must not consume the selected method's caller budget.
-        distance, edges, truncated = self._diff_callers([focus], depth, scope)
+        missing = bool(diff_method) and requested is None
         count_scope = (depth, app, vendor)
         if self._count_scope != count_scope:
             self._node_counts.clear()
             self._count_scope = count_scope
-        self._node_counts[focus] = self._visual_node_count(distance, edges)
+        if not missing:
+            focus = requested if requested is not None else changed[order[info["selected"]]][0]
+            info["method"] = self.method_name(focus)
+            # A large branch-wide catalog must not consume the selected method's caller budget.
+            distance, edges, truncated = self._diff_callers([focus], depth, scope)
+            self._node_counts[focus] = self._visual_node_count(distance, edges)
         for seed in changed_seeds:
             if seed not in self._node_counts:
                 nodes, links, _ = self._diff_callers([seed], depth, scope)
                 self._node_counts[seed] = self._visual_node_count(nodes, links)
         info["nodeCounts"] = {self.method_name(seed): self._node_counts[seed] for seed in changed_seeds}
+
+        if missing:
+            info["missingMethod"] = diff_method
+            return self._slice(None, [], [], False, False) | dict(entries=[], highlighted=[], changed=[], diff=info)
+
         result = self._slice(focus, distance, edges, True, truncated)
         return result | dict(
             entries=self._entries_within(distance, app),

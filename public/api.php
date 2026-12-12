@@ -159,7 +159,7 @@ try {
             default => 'all',
         };
         header('Content-Type: text/html; charset=utf-8');
-        echo (new Html3dRenderer())->render($result['slice'], $mode, $overview);
+        echo (new Html3dRenderer())->render($result['slice'], $mode, $overview, web: true);
         return;
     }
 

@@ -1,3 +1,40 @@
+# PHP Call Graph 0.5.0
+
+## Graph navigation and rendering
+
+- Moving the pointer over a stationary graph updates tooltips without redrawing
+  the WebGL scene. Camera, viewport and graph changes render at up to 30 FPS.
+- **Группировка** folds methods by class or namespace. Clicking a group reveals
+  its methods. The target, entry points, changed methods and queues stay visible
+  as separate nodes.
+- **Только маршрут** hides surrounding calls. The entry-point dialog lists
+  methods and route names on separate lines. Selecting an entry keeps all
+  highlighted paths from that entry to the target.
+- The explorer serves its JavaScript libraries locally. Both 2D and 3D HTML
+  exports include their dependencies and open offline.
+
+## Index and trace fixes
+
+- The branch diff reports when the selected method is unavailable under the
+  current filters and keeps the remaining methods available for selection.
+- The watcher retries failed builds even when the input files have not changed.
+  A change to Git HEAD or the comparison base during analysis stops publication
+  of the pending index or evidence snapshot.
+- Evidence snapshots now include SHA-256 hashes of call-site files. Rebuilding
+  the index skips observations from modified or missing files.
+
+## Upgrading from 0.4.0
+
+The Docker update command is `docker compose up -d --build web`. The updated
+explorer works with the existing SQLite index and PhpStorm plugin.
+
+Automatic imports skip v1 snapshots because they lack source hashes. A new
+test run with `pcg --run` generates v2 snapshots. With `changed_only`, suites
+with v1 snapshots run again. Explicit imports with `--trace` still accept v1
+and issue a warning.
+
+[Graph controls](README.md#legend-and-controls) · [Легенда и управление](README.ru.md#легенда-и-управление)
+
 # PHP Call Graph 0.4.0
 
 - **Изменения ветки** lists changed PHP methods and named functions by class and

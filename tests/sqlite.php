@@ -174,8 +174,13 @@ try {
         chdir($previousDirectory);
     }
 
-    $record = static fn (int $hits): string => "PHP Call Graph evidence v1\n"
-        . json_encode(['Shared\Runner::execute', 'One\Handler::process', $root . '/Source.php', $line, $hits], JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR) . "\n";
+    $sourceFile = $root . '/Source.php';
+    $callRecord = static fn (int $hits): string =>
+        json_encode(['Shared\Runner::execute', 'One\Handler::process', $sourceFile, $line, $hits], JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR) . "\n";
+    $legacy = static fn (int $hits): string => "PHP Call Graph evidence v1\n" . $callRecord($hits);
+    $record = static fn (int $hits): string => "PHP Call Graph evidence v2\n"
+        . json_encode([$sourceFile => hash_file('sha256', $sourceFile)], JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR) . "\n"
+        . $callRecord($hits);
     $observations = static function () use ($dbFile): array {
         $db = new PDO('sqlite:' . $dbFile);
 
@@ -184,14 +189,20 @@ try {
     $evidence = $dbFile . '.evidence';
     $suite = $evidence . '/first.pcg';
     $raw = $root . '/input.pcg';
-    file_put_contents($raw, $record(2));
+    file_put_contents($raw, $legacy(2));
     [$status, $output] = $run([...$options, '--trace=' . $raw, '--save-evidence=' . $suite]);
     expect($status === 0 && file_get_contents($suite) === $record(2), 'A named snapshot can create the evidence directory: ' . $output);
     file_put_contents($evidence . '/second.pcg', $record(3));
+    $legacySnapshot = $evidence . '/legacy.pcg';
+    file_put_contents($legacySnapshot, $legacy(13));
     foreach ([[], ['--trace=./graph.sqlite.evidence/first.pcg', '--trace-root=' . dirname($root)]] as $args) {
         [$status, $output] = $run([...$options, ...$args]);
-        expect($status === 0 && str_contains($output, 'Building adjacency lists') && $observations() === [['confirmed', 5]], 'Rebuilds import both suites once at their saved paths: ' . $output);
+        expect($status === 0 && str_contains($output, 'Skipping legacy evidence') && $observations() === [['confirmed', 5]], 'Rebuilds import both current snapshots once and skip legacy evidence: ' . $output);
     }
+    [$status, $output] = $run([...$options, '--trace=' . $legacySnapshot]);
+    expect($status === 0 && str_contains($output, 'Importing legacy evidence') && $observations() === [['confirmed', 18]],
+        'Explicit imports still permit legacy snapshots with a warning: ' . $output);
+    unlink($legacySnapshot);
 
     file_put_contents($raw, $record(7));
     [$status, $output] = $run([...$options, '--trace=' . $raw, '--trace=' . $evidence . '/second.pcg', '--save-evidence=' . $suite]);
@@ -206,6 +217,12 @@ try {
     [$status, $output] = $run([...$options, '--run', '', '--', ...$testCommand, $record(11)]);
     expect($status === 0 && $observations() === [['confirmed', 21]], 'SQLite --run saves observations by default: ' . $output);
     expect(file_get_contents($evidence . '/run.pcg') === $record(11), 'The default snapshot contains only this test run');
+
+    $source = file_get_contents($sourceFile);
+    file_put_contents($sourceFile, str_replace('<?php', "<?php\n", $source));
+    [$status, $output] = $run($options);
+    expect($status === 0 && $observations() === [], 'Snapshot hits for old call lines must not survive as runtime edges: ' . $output);
+    file_put_contents($sourceFile, $source);
 
     [$status, $output] = $run([$options[0]]);
     expect($status === 0 && $observations() === [['confirmed', 21]], 'Changing application contexts keeps recorded calls: ' . $output);

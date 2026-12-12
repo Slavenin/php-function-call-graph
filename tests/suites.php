@@ -120,11 +120,28 @@ try {
     expect($status === 0 && $hits() === 5 && substr_count($output, 'Reuse traces for ') === 2, 'The next build reuses snapshots without adding hits.', $output);
     expect(file_get_contents($root . '/hooks') === "setup\nteardown\n", 'A cache hit needs no setup or teardown.');
 
+    $snapshot = $file . '.evidence/suite-named.pcg';
+    $marker = dirname($snapshot) . '/.suites/suite-named.pcg.sha256';
+    [$fingerprint] = explode(' ', file_get_contents($marker), 2);
+    file_put_contents($snapshot, "PHP Call Graph evidence v1\n");
+    file_put_contents($marker, $fingerprint . ' ' . hash_file('sha256', $snapshot));
+    [$status, $output] = $run($settings);
+    expect($status === 0 && $hits() === 5 && str_contains($output, 'Run test suite suite-named.pcg')
+        && str_contains($output, 'Reuse traces for suite-discovered-'), 'A matching legacy snapshot must rerun its suite.', $output);
+
+    [$header, $digests, $calls] = explode("\n", file_get_contents($snapshot), 3);
+    $sources = json_decode($digests, true, flags: JSON_THROW_ON_ERROR);
+    $sources[$workspace . '/removed-source.php'] = hash('sha256', '');
+    file_put_contents($snapshot, $header . "\n" . json_encode($sources, JSON_THROW_ON_ERROR) . "\n" . $calls);
+    file_put_contents($marker, $fingerprint . ' ' . hash_file('sha256', $snapshot));
+    [$status, $output] = $run($settings);
+    expect($status === 0 && $hits() === 5 && str_contains($output, 'Run test suite suite-named.pcg')
+        && str_contains($output, 'Reuse traces for suite-discovered-'), 'A missing source should invalidate the suite even when its marker matches.', $output);
+
     $original = hash_file('sha256', $file);
     file_put_contents($root . '/tests/named/count.txt', '-1');
     [$status, $output] = $run($settings);
     expect($status === 23 && hash_file('sha256', $file) === $original, 'A failed retry must preserve the published SQLite database.', $output);
-    $snapshot = $file . '.evidence/suite-named.pcg';
     expect(!is_file($snapshot) && is_file(dirname($snapshot) . '/.suites/suite-named.pcg.sha256.previous'), 'A failed suite keeps its last snapshot outside automatic imports.', $output);
 
     file_put_contents($root . '/tests/named/count.txt', '-2');
@@ -150,7 +167,7 @@ try {
     expect($status === 124 && $hits() === 0 && str_contains($output, 'Trace run timed out'), 'Partial publication omits the timed-out suite.', $output);
 
     $history = file_get_contents($root . '/run.log');
-    expect(substr_count($history, "found\n") === 1 && substr_count($history, "named\n") === 5, 'Only changed or failed suites execute again.');
+    expect(substr_count($history, "found\n") === 1 && substr_count($history, "named\n") === 7, 'Only changed, stale, legacy or failed suites execute again.');
 } finally {
     $entries = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($workspace, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);
     foreach ($entries as $entry) {

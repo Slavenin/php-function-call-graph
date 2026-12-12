@@ -13,6 +13,7 @@ final class CallGraphBuilder
      * @param list<string> $traces
      * @param iterable<GraphEdge> $compiledAsyncEdges
      * @param list<string> $storedEvidence
+     * @param (callable(): void)|null $beforeSave
      */
     public function build(
         ProjectIndex $index,
@@ -23,6 +24,7 @@ final class CallGraphBuilder
         ?string $saveEvidence = null,
         iterable $compiledAsyncEdges = [],
         array $storedEvidence = [],
+        ?callable $beforeSave = null,
     ): CallGraph
     {
         $graph = new CallGraph();
@@ -32,9 +34,10 @@ final class CallGraphBuilder
 
         $symbols = $traces !== [] || $storedEvidence !== [] || $asyncMap !== null ? self::symbols($index) : [];
         $observed = [];
-        $this->readObservations($observed, $traces, $symbols, $traceRoot, $projectRoot);
+        $reader = new TraceReader();
+        $this->readObservations($reader, $observed, $traces, $symbols, $traceRoot, $projectRoot);
         $fresh = $saveEvidence === null ? [] : $observed;
-        $this->readObservations($observed, $storedEvidence, $symbols, null, $projectRoot);
+        $this->readObservations($reader, $observed, $storedEvidence, $symbols, null, $projectRoot);
 
         $asyncCallSites = [];
         $routes = [];
@@ -62,7 +65,7 @@ final class CallGraphBuilder
         }
 
         if ($saveEvidence !== null) {
-            $this->saveEvidence($saveEvidence, $fresh);
+            $this->saveEvidence($reader, $saveEvidence, $fresh, $beforeSave);
             unset($fresh);
         }
 
@@ -125,12 +128,21 @@ final class CallGraphBuilder
     /**
      * @param list<string> $traces
      * @param array<string, string> $symbols
+     * @param (callable(): void)|null $beforeSave
      */
-    public function compactTraces(array $traces, array $symbols, ?string $traceRoot, string $projectRoot, string $path): void
+    public function compactTraces(
+        array $traces,
+        array $symbols,
+        ?string $traceRoot,
+        string $projectRoot,
+        string $path,
+        ?callable $beforeSave = null,
+    ): void
     {
         $observed = [];
-        $this->readObservations($observed, $traces, $symbols, $traceRoot, $projectRoot);
-        $this->saveEvidence($path, $observed);
+        $reader = new TraceReader();
+        $this->readObservations($reader, $observed, $traces, $symbols, $traceRoot, $projectRoot);
+        $this->saveEvidence($reader, $path, $observed, $beforeSave);
     }
 
     /**
@@ -138,9 +150,15 @@ final class CallGraphBuilder
      * @param list<string> $traces
      * @param array<string, string> $symbols
      */
-    private function readObservations(array &$observed, array $traces, array $symbols, ?string $traceRoot, ?string $projectRoot): void
+    private function readObservations(
+        TraceReader $reader,
+        array &$observed,
+        array $traces,
+        array $symbols,
+        ?string $traceRoot,
+        ?string $projectRoot,
+    ): void
     {
-        $reader = new TraceReader();
         foreach ($traces as $trace) {
             foreach ($reader->calls($trace, $symbols, $traceRoot, $projectRoot) as [$from, $to, $file, $line, $hits]) {
                 $key = GraphEdge::callSiteKey($from, $to, $file, $line);
@@ -154,17 +172,10 @@ final class CallGraphBuilder
     }
 
     /** @param array<string, array{string, string, string, int, int}> $observed */
-    private function saveEvidence(string $path, array $observed): void
+    private function saveEvidence(TraceReader $reader, string $path, array $observed, ?callable $beforeSave): void
     {
-        if (file_exists($path) || is_link($path)) {
-            $input = is_file($path) ? @fopen($path, 'rb') : false;
-            $header = $input === false ? false : fgets($input, strlen(TraceReader::EVIDENCE_HEADER) + 1);
-            if ($input !== false) {
-                fclose($input);
-            }
-            if ($header !== TraceReader::EVIDENCE_HEADER) {
-                throw new \RuntimeException(sprintf('Refusing to overwrite a file that is not an evidence snapshot: %s', $path));
-            }
+        if ((file_exists($path) || is_link($path)) && TraceReader::evidenceVersion($path) === null) {
+            throw new \RuntimeException(sprintf('Refusing to overwrite a file that is not an evidence snapshot: %s', $path));
         }
 
         $directory = dirname($path);
@@ -178,13 +189,28 @@ final class CallGraphBuilder
                 throw new \RuntimeException(sprintf('Cannot write evidence snapshot: %s', $path));
             }
             try {
+                $files = [];
+
+                foreach ($observed as [, , $file]) {
+                    $files[$file] ??= $reader->sourceDigest($file);
+                }
+                $files = array_filter($files);
                 $this->writeEvidenceLine($output, TraceReader::EVIDENCE_HEADER);
+                $line = json_encode((object) $files, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+                $this->writeEvidenceLine($output, $line . "\n");
+
                 foreach ($observed as $record) {
-                    $this->writeEvidenceLine($output, json_encode($record, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR) . "\n");
+                    if (isset($files[$record[2]])) {
+                        $this->writeEvidenceLine($output, json_encode($record, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR) . "\n");
+                    }
                 }
             } finally {
                 fclose($output);
             }
+            if ($beforeSave !== null) {
+                $beforeSave();
+            }
+
             if (!@rename($temporary, $path)) {
                 throw new \RuntimeException(sprintf('Cannot replace evidence snapshot: %s', $path));
             }

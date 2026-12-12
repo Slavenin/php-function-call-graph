@@ -48,7 +48,7 @@ main .loading { z-index: 1; padding: 12px; border-radius: 6px; background: #101f
 main:has(.loading:not([hidden])) #empty { visibility: hidden; }
 @keyframes spin { to { transform: rotate(1turn); } }
 @media (prefers-reduced-motion: reduce) { .loading::before { animation: none; } }
-#empty { text-align: center; padding: 24px; }
+#empty { text-align: center; padding: 24px; overflow-wrap: anywhere; }
 @media (max-width: 760px) {
   body.search-open { grid-template: auto 38dvh minmax(0, 1fr) / minmax(0, 1fr); }
   aside { border-right: 0; border-bottom: 1px solid #253951; }

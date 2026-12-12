@@ -8,7 +8,72 @@ use PhpCallGraph\Support\PhpName;
 
 final class TraceReader
 {
-    public const EVIDENCE_HEADER = "PHP Call Graph evidence v1\n";
+    public const EVIDENCE_HEADER = "PHP Call Graph evidence v2\n";
+    private const LEGACY_HEADER = "PHP Call Graph evidence v1\n";
+
+    /** @var array<string, string|false> */
+    private array $digests = [];
+
+    public static function evidenceVersion(string $path): ?int
+    {
+        $compressed = str_ends_with($path, '.gz') && function_exists('gzopen');
+        $stream = is_file($path) ? ($compressed ? @gzopen($path, 'rb') : @fopen($path, 'rb')) : false;
+
+        if ($stream === false) {
+            return null;
+        }
+
+        try {
+            $length = strlen(self::EVIDENCE_HEADER) + 1;
+            $header = $compressed ? gzgets($stream, $length) : fgets($stream, $length);
+
+            return match ($header) {
+                self::EVIDENCE_HEADER => 2,
+                self::LEGACY_HEADER => 1,
+                default => null,
+            };
+        } finally {
+            $compressed ? gzclose($stream) : fclose($stream);
+        }
+    }
+
+    public function sourceDigest(string $path): string|false
+    {
+        if (!array_key_exists($path, $this->digests)) {
+            $this->digests[$path] = self::validEvidencePath($path) && !str_contains($path, '://') && is_file($path)
+                ? @hash_file('sha256', $path) : false;
+        }
+
+        return $this->digests[$path];
+    }
+
+    /** Check the source table of an uncompressed snapshot without reading its calls. */
+    public function hasCurrentSources(string $path): bool
+    {
+        $stream = is_file($path) ? @fopen($path, 'rb') : false;
+
+        if ($stream === false) {
+            return false;
+        }
+
+        try {
+            if (fgets($stream, strlen(self::EVIDENCE_HEADER) + 1) !== self::EVIDENCE_HEADER) {
+                return false;
+            }
+
+            foreach (self::parseDigests(fgets($stream), $path) as $file => $digest) {
+                if ($this->sourceDigest($file) !== $digest) {
+                    return false;
+                }
+            }
+
+            return true;
+        } catch (\RuntimeException) {
+            return false;
+        } finally {
+            fclose($stream);
+        }
+    }
 
     /**
      * @param array<string, string> $symbols
@@ -36,16 +101,8 @@ final class TraceReader
         try {
             $read = static fn () => $compressed ? gzgets($stream) : fgets($stream);
             $line = $read();
-            if ($line === self::EVIDENCE_HEADER) {
-                while (($line = $read()) !== false) {
-                    $edge = self::parseEvidence($line, $path);
-                    [$from, $to, $file, $row, $hits] = $edge;
-                    $caller = $symbols[strtolower($from)] ?? null;
-                    $callee = $symbols[strtolower($to)] ?? null;
-                    if ($caller !== null && $callee !== null) {
-                        yield [$caller, $callee, self::mapPath($file, $tracePrefix, $projectPrefix), $row, $hits];
-                    }
-                }
+            if ($line === self::EVIDENCE_HEADER || $line === self::LEGACY_HEADER) {
+                yield from $this->evidenceCalls($read, $path, $symbols, $tracePrefix, $projectPrefix, $line === self::LEGACY_HEADER);
 
                 return;
             }
@@ -103,24 +160,86 @@ final class TraceReader
         }
     }
 
-    /** @return array{string, string, string, int, int} */
-    private static function parseEvidence(string $line, string $path): array
+    /** @return \Generator<array{string, string, string, int, int}> */
+    private function evidenceCalls(
+        callable $read,
+        string $path,
+        array $symbols,
+        ?string $tracePrefix,
+        ?string $projectPrefix,
+        bool $legacy,
+    ): \Generator
+    {
+        $digests = $legacy ? [] : self::parseDigests($read(), $path);
+
+        while (($line = $read()) !== false) {
+            [$from, $to, $file, $row, $hits] = self::parseEvidence(self::decodeEvidence($line, $path), $path);
+
+            if (!$legacy && !isset($digests[$file])) {
+                throw new \RuntimeException(sprintf('Missing evidence source digest in %s', $path));
+            }
+
+            $caller = $symbols[strtolower($from)] ?? null;
+            $callee = $symbols[strtolower($to)] ?? null;
+
+            if ($caller === null || $callee === null) {
+                continue;
+            }
+
+            $mapped = self::mapPath($file, $tracePrefix, $projectPrefix);
+
+            if ($legacy || $this->sourceDigest($mapped) === $digests[$file]) {
+                yield [$caller, $callee, $mapped, $row, $hits];
+            }
+        }
+    }
+
+    /** @return array<string, string> */
+    private static function parseDigests(string|false $line, string $path): array
+    {
+        $table = $line === false ? null : self::decodeEvidence($line, $path);
+
+        if (!$table instanceof \stdClass) {
+            throw new \RuntimeException(sprintf('Missing evidence source table in %s', $path));
+        }
+
+        $digests = get_object_vars($table);
+
+        foreach ($digests as $file => $digest) {
+            if (!self::validEvidencePath($file) || !is_string($digest) || !preg_match('/^[0-9a-f]{64}$/D', $digest)) {
+                throw new \RuntimeException(sprintf('Invalid source digest in %s', $path));
+            }
+        }
+
+        return $digests;
+    }
+
+    private static function decodeEvidence(string $line, string $path): mixed
     {
         try {
-            $record = json_decode($line, false, 8, JSON_THROW_ON_ERROR);
+            return json_decode($line, false, 8, JSON_THROW_ON_ERROR);
         } catch (\JsonException $error) {
             throw new \RuntimeException(sprintf('Invalid evidence in %s: %s', $path, $error->getMessage()), previous: $error);
         }
+    }
+
+    /** @return array{string, string, string, int, int} */
+    private static function parseEvidence(mixed $record, string $path): array
+    {
         if (
             !is_array($record) || count($record) !== 5
-            || !is_string($record[0]) || !is_string($record[1]) || !is_string($record[2])
-            || $record[2] === '' || str_contains($record[2], "\0")
+            || !is_string($record[0]) || !is_string($record[1]) || !self::validEvidencePath($record[2])
             || !is_int($record[3]) || $record[3] < 0 || !is_int($record[4]) || $record[4] < 1
         ) {
             throw new \RuntimeException(sprintf('Invalid evidence record in %s', $path));
         }
 
         return $record;
+    }
+
+    private static function validEvidencePath(mixed $file): bool
+    {
+        return is_string($file) && $file !== '' && !str_contains($file, "\0");
     }
 
     private static function mapPath(string $file, ?string $tracePrefix, ?string $projectPrefix): string

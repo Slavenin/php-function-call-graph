@@ -12,7 +12,7 @@ final class HtmlRenderer
     {
         $json = (new JsonRenderer())->render($slice);
 
-        return str_replace('/* graph data */', $json, <<<'HTML'
+        return strtr(<<<'HTML'
 <!doctype html>
 <html lang="ru">
 <head>
@@ -99,9 +99,7 @@ main { position: relative; min-height: 0; background-color: #f5f7fb; background-
   </main>
   <div id="tip" role="tooltip" hidden></div>
 </div>
-<script src="https://cdn.jsdelivr.net/npm/cytoscape@3.35.0/dist/cytoscape.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/dagre@0.8.5/dist/dagre.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/cytoscape-dagre@2.5.0/cytoscape-dagre.js"></script>
+/* graph scripts */
 <script>
 const data = /* graph data */;
 
@@ -112,7 +110,7 @@ const tip = $("tip");
 if (typeof cytoscape !== "function" || !byId.has(data.target)) {
   $("empty").hidden = false;
   $("empty").textContent = byId.has(data.target)
-    ? "Не загрузился Cytoscape.js. Проверьте доступ к CDN и обновите страницу."
+    ? "Не удалось запустить библиотеку 2D-графа."
     : "Метод не найден: " + data.target;
   $("settings").inert = true;
   $("details").hidden = true;
@@ -512,6 +510,9 @@ function renderGraph() {
 </script>
 </body>
 </html>
-HTML);
+HTML, [
+            '/* graph scripts */' => GraphScripts::render('2d'),
+            '/* graph data */' => $json,
+        ]);
     }
 }

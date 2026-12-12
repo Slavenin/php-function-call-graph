@@ -35,6 +35,9 @@ try {
     file_put_contents($project . '/Workflow.php', $source);
     $record = static fn (int $hits): string => "PHP Call Graph evidence v1\n"
         . json_encode([$from, $to, $project . '/Workflow.php', 5, $hits], JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR) . "\n";
+    $snapshotRecord = static fn (int $hits): string => "PHP Call Graph evidence v2\n"
+        . json_encode([$project . '/Workflow.php' => hash('sha256', $source)], JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR) . "\n"
+        . explode("\n", $record($hits), 2)[1];
     file_put_contents($root . '/observed.pcg', $record(7));
 
     $run = static function (array $args, ?string $cwd = null) use ($root): array {
@@ -148,10 +151,10 @@ try {
     [$status, $output] = $run(['--config=' . $auto]);
     expect($status === 0 && is_file($marker), 'Explicit config may run its argv list in the project directory: ' . $output);
     $snapshot = $project . '/graph.sqlite.evidence/run.pcg';
-    expect(file_get_contents($snapshot) === $record(3), 'The configured test run publishes a snapshot.');
+    expect(file_get_contents($snapshot) === $snapshotRecord(3), 'The configured test run publishes a snapshot.');
 
     [$status, $output] = $run(['--config=' . $auto, '--run', '--', PHP_BINARY, '-n', 'trace.php', 'with spaces', $record(7)]);
-    expect($status === 0 && file_get_contents($snapshot) === $record(7), 'A custom command after -- overrides configured argv without an empty method: ' . $output);
+    expect($status === 0 && file_get_contents($snapshot) === $snapshotRecord(7), 'A custom command after -- overrides configured argv without an empty method: ' . $output);
 } finally {
     $entries = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);
     foreach ($entries as $entry) {
