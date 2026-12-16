@@ -9,6 +9,7 @@ const searchToggle = $("search-toggle");
 const detailsToggle = $("details-toggle");
 const diffToggle = $("diff-toggle");
 const components = $("diff-component");
+const diffGroups = $("diff-group");
 const short = name => name.split("\\").at(-1);
 const scope = () => ({ app: $("app").value, vendor: $("vendor").checked ? 1 : 0 });
 const kindLabels = { queue: "Очередь", command: "Команда", controller: "Контроллер", listener: "Событие", candidate: "Возможный вход" };
@@ -71,7 +72,7 @@ function showError(message) {
 }
 
 function updateScopeHint() {
-  $("app-hint").hidden = $("app").options.length === 1 || $("app").value !== "";
+  $("app-hint").hidden = diffMode || $("app").options.length === 1 || $("app").value !== "";
 }
 
 function setLoading(region, loader, active) {
@@ -95,6 +96,7 @@ function clearGraph() {
   if (panel === "details") showPanel(null);
   frame.hidden = true;
   $("graph-count").replaceChildren();
+  $("graph-find").replaceChildren();
   frame.removeAttribute("srcdoc");
   $("empty").hidden = false;
   setLoading(stage, "graph-loading", false);
@@ -111,7 +113,7 @@ function showEntries(entries) {
   const items = $("entry-results");
   if (!entries.length) {
     const empty = document.createElement("li");
-    empty.textContent = $("app-hint").hidden ? "Точки входа не найдены в пределах обхода." : "Выберите приложение для поиска его точек входа.";
+    empty.textContent = "Точки входа не найдены в пределах обхода.";
     items.append(empty);
     return;
   }
@@ -120,7 +122,8 @@ function showEntries(entries) {
     item.title = entry.name;
     item.textContent = short(entry.name);
     const detail = document.createElement("small");
-    detail.textContent = [kindLabels[entry.kind] ?? entry.kind, entry.label, "связей " + entry.distance].join(" · ");
+    const distance = (entry.apps?.length > 1 ? "мин. связей " : "связей ") + entry.distance;
+    detail.textContent = [kindLabels[entry.kind] ?? entry.kind, entry.label, entry.apps?.join(", "), distance].filter(Boolean).join(" · ");
     item.append(detail);
     items.append(item);
   }
@@ -128,10 +131,12 @@ function showEntries(entries) {
 
 function setDiffMode(active) {
   diffMode = active;
+  updateScopeHint();
   component = 0;
   diffMethod = null;
   diffToggle.setAttribute("aria-pressed", String(active));
   components.hidden = true;
+  diffGroups.hidden = true;
   $("diff-summary").textContent = "";
   $("empty").textContent = active ? "В выбранном графе нет изменённых методов." : "Выберите метод, чтобы открыть граф вызовов.";
 }
@@ -193,6 +198,19 @@ function showDiff(info, truncated) {
   const group = info.method ? info.components[component] : null;
   components.value = info.method ?? "";
   components.hidden = !methodCount;
+  const choices = info.components.map(({ name, changed, nodes }, index) => {
+    const option = new Option(`Группа ${index + 1} · ${changed} из ${info.count}`, String(index));
+    option.title = `${name} · ${nodes} ${nodeUnits[nodePlural.select(nodes)]}`;
+    return option;
+  });
+  if (!group && choices.length > 1) {
+    const placeholder = new Option("Выберите группу изменений", "");
+    placeholder.disabled = true;
+    choices.unshift(placeholder);
+  }
+  diffGroups.replaceChildren(...choices);
+  diffGroups.value = group ? String(component) : "";
+  diffGroups.hidden = info.components.length < 2;
   const summary = [];
   if (info.base) summary.push(`${info.baseRef} (${info.base.slice(0, 9)})`);
   if (group) summary.push(`Группа ${component + 1} из ${info.components.length} · Изменено методов в группе: ${group.changed} из ${info.count}`);
@@ -212,6 +230,19 @@ function showDiff(info, truncated) {
   }
 }
 
+function remember(depth = $("depth").value, selectedScope = scope()) {
+  const share = new URLSearchParams({ ...selectedScope, depth });
+  if (diffMode) {
+    share.set("mode", "diff");
+    share.set("component", component);
+    if (diffMethod) share.set("diffMethod", diffMethod);
+    if (focusedMethod) share.set("target", focusedMethod);
+  } else {
+    share.set("target", target.name);
+  }
+  history.replaceState(null, "", "?" + share);
+}
+
 async function showGraph({ suggestCurrent = false } = {}) {
   clearGraph();
   status();
@@ -228,19 +259,7 @@ async function showGraph({ suggestCurrent = false } = {}) {
   const current = graphRevision;
   const depth = $("depth").value;
   const selectedScope = scope();
-  const remember = () => {
-    const share = new URLSearchParams({ ...selectedScope, depth });
-    if (diffMode) {
-      share.set("mode", "diff");
-      share.set("component", component);
-      if (diffMethod) share.set("diffMethod", diffMethod);
-      if (focusedMethod) share.set("target", focusedMethod);
-    } else {
-      share.set("target", target.name);
-    }
-    history.replaceState(null, "", "?" + share);
-  };
-  remember();
+  remember(depth, selectedScope);
   graphController = new AbortController();
   const { signal } = graphController;
   $("empty").hidden = true;
@@ -264,7 +283,7 @@ async function showGraph({ suggestCurrent = false } = {}) {
       setLoading(stage, "graph-loading", false);
       $("empty").hidden = false;
       showDiff(emptyDiff.diff, emptyDiff.truncated);
-      remember();
+      remember(depth, selectedScope);
       return;
     }
     const html = await response.text();
@@ -282,6 +301,7 @@ async function showGraph({ suggestCurrent = false } = {}) {
       }
       const graphDocument = frame.contentDocument;
       $("graph-count").replaceChildren(graphDocument.getElementById("counter"));
+      $("graph-find").replaceChildren(graphDocument.getElementById("graphFind"));
       const innerToggle = graphDocument.getElementById("panelToggle");
       innerToggle.hidden = true;
       detailsToggle.disabled = false;
@@ -295,7 +315,7 @@ async function showGraph({ suggestCurrent = false } = {}) {
       if (overview.diff) showDiff(overview.diff, overview.truncated);
       if (document.activeElement === document.body) frame.focus({ preventScroll: true });
       status(overview.truncated ? "Граф ограничен глубиной или числом связей." : "");
-      remember();
+      remember(depth, selectedScope);
     };
     frame.srcdoc = html;
     frame.hidden = false;
@@ -391,6 +411,17 @@ components.addEventListener("change", () => {
   const option = components.selectedOptions[0];
   if (!option || option.disabled) return;
   diffMethod = option.value;
+  if (stage.getAttribute("aria-busy") !== "true" && !frame.hidden && frame.contentWindow?.focusDiffMethod?.(diffMethod)) {
+    remember();
+    return;
+  }
+  showGraph();
+});
+diffGroups.addEventListener("change", () => {
+  const option = diffGroups.selectedOptions[0];
+  if (!option || option.disabled) return;
+  component = Number(option.value);
+  diffMethod = null;
   showGraph();
 });
 
@@ -459,4 +490,70 @@ async function init() {
   }
 }
 
-init();
+function watchIndex() {
+  const indicator = $("index-status");
+  const message = $("index-message");
+  const reload = $("index-reload");
+  let versionAtLoad;
+  let initialized = false;
+  let statusReceived = false;
+  let polling = false;
+  let timer;
+
+  reload.addEventListener("click", () => location.reload());
+
+  function start() {
+    initialized = true;
+    init();
+  }
+
+  async function poll() {
+    if (document.hidden || polling) return;
+    polling = true;
+    let delay = 5000;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 3000);
+    try {
+      const response = await request("status", {}, controller.signal);
+      const {building, version} = await response.json();
+      if (document.hidden) return;
+      if (typeof building !== "boolean" || (version !== null && typeof version !== "string")) {
+        throw new Error("Invalid index status");
+      }
+
+      statusReceived = true;
+      delay = building ? 2000 : 5000;
+      if (versionAtLoad === undefined && (version !== null || initialized)) versionAtLoad = version;
+      if (!initialized && version !== null) start();
+      if (!initialized) $("empty").textContent = "Поиск станет доступен после первой сборки индекса.";
+
+      const hasUpdate = !building && version !== null && versionAtLoad !== version;
+      let text = "";
+      if (building) {
+        text = version === null ? "Идёт расчёт графа…" : "Идёт пересчёт графа… Данные предыдущей сборки";
+      } else if (version === null) {
+        text = "Индекс графа ещё не создан";
+      } else if (hasUpdate) {
+        text = "Доступен новый индекс";
+      }
+      if (message.textContent !== text) message.textContent = text;
+      message.classList.toggle("loading", building);
+      reload.hidden = !hasUpdate;
+      indicator.hidden = text === "";
+    } catch {
+      if (!document.hidden && !statusReceived && !initialized) start();
+    } finally {
+      clearTimeout(timeout);
+      polling = false;
+      if (!document.hidden) timer = setTimeout(poll, delay);
+    }
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    clearTimeout(timer);
+    if (!document.hidden) poll();
+  });
+  poll();
+}
+
+watchIndex();

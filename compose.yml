@@ -3,6 +3,7 @@ services:
     image: ${PHP_CALL_GRAPH_WEB_IMAGE:-php:8.2-cli}
     depends_on:
       - analysis
+      - watch
     working_dir: /app
     entrypoint: ["php"]
     command: ["-d", "display_errors=0", "-S", "0.0.0.0:8094", "-t", "public"]
@@ -27,7 +28,7 @@ services:
       PHP_CALL_GRAPH_DB: /graph/graph.sqlite
 
   php:
-    build:
+    build: &php_build
       context: .
       dockerfile_inline: |
         FROM php:8.2-cli
@@ -67,6 +68,27 @@ services:
           --format=json \
           --out=/tmp/call-graph.json
         cat /tmp/call-graph.json
+
+  watch:
+    build: *php_build
+    network_mode: none
+    user: "${PHP_CALL_GRAPH_UID:-1000}:${PHP_CALL_GRAPH_GID:-1000}"
+    working_dir: /app
+    command: ["php", "-d", "memory_limit=2600M", "bin/php-call-graph", "--no-run", "--out=/graph/graph.sqlite", "--cache-dir=/cache"]
+    environment:
+      PHP_CALL_GRAPH_WATCH_SERVICE: "1"
+      PHP_CALL_GRAPH_PROJECT_DIR: "${PHP_CALL_GRAPH_PROJECT_DIR:-}"
+      PHP_CALL_GRAPH_PROJECT_TARGET: "${PHP_CALL_GRAPH_PROJECT_TARGET:-/project}"
+    volumes:
+      - .:/app:ro
+      - type: bind
+        source: "${PHP_CALL_GRAPH_PROJECT_DIR:-.}"
+        target: "${PHP_CALL_GRAPH_PROJECT_TARGET:-/project}"
+        read_only: true
+        bind:
+          create_host_path: false
+      - "${PHP_CALL_GRAPH_DB_DIR:-./var/graph}:/graph"
+      - "${PHP_CALL_GRAPH_CACHE_HOST_DIR:-./var/cache}:/cache"
 
 volumes:
   composer-cache:

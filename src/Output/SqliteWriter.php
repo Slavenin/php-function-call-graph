@@ -47,7 +47,7 @@ final class SqliteWriter
     public static function acquire(string $file): self
     {
         $file = self::outputPath($file);
-        $lockPath = dirname($file) . '/.sqlite-writer-' . hash('sha256', basename($file)) . '.lock';
+        $lockPath = self::lockPath($file);
 
         if (is_link($lockPath)) {
             throw new RuntimeException('The graph output or its writer lock points to a lock file.');
@@ -74,6 +74,32 @@ final class SqliteWriter
         $writer->lock = $lock;
 
         return $writer;
+    }
+
+    public static function isWriting(string $file): bool
+    {
+        $lockPath = self::lockPath($file);
+        clearstatcache(true, $lockPath);
+
+        if (is_link($lockPath) || !is_file($lockPath)) {
+            return false;
+        }
+
+        $lock = @fopen($lockPath, 're');
+
+        if ($lock === false) {
+            return false;
+        }
+
+        $busy = !flock($lock, LOCK_SH | LOCK_NB, $wouldBlock) && $wouldBlock === 1;
+        fclose($lock);
+
+        return $busy;
+    }
+
+    private static function lockPath(string $file): string
+    {
+        return dirname($file) . '/.sqlite-writer-' . hash('sha256', basename($file)) . '.lock';
     }
 
     /**

@@ -29,7 +29,7 @@ final class CompiledContainer
         $this->data = $metadata?->remember(
             'symfony-container',
             $xmlFile,
-            hash('sha256', $xml) . ':' . ($routes === false ? 'missing' : hash('sha256', $routes)),
+            'v2:' . hash('sha256', $xml) . ':' . ($routes === false ? 'missing' : hash('sha256', $routes)),
             $build,
         ) ?? $build();
     }
@@ -193,6 +193,7 @@ final class CompiledContainer
             }
         }
 
+        $seen = [];
         foreach ($this->data['taggedEntries'] as [$class, $action, $kind, $label]) {
             if (!isset($index->classes[$class])) {
                 continue;
@@ -204,7 +205,8 @@ final class CompiledContainer
                 $method = $index->resolveDirectMethod($class, '__invoke');
             }
 
-            if ($method !== null) {
+            if ($method !== null && !isset($seen[$kind][$method][$label])) {
+                $seen[$kind][$method][$label] = true;
                 yield compact('method', 'kind', 'label');
             }
         }

@@ -46,13 +46,36 @@ $run = static function (string $file) use ($cli): array {
     return [proc_close($process), $text];
 };
 
+$readStatus = static function (string $file): array {
+    $script = <<<'PHP'
+$_SERVER['REQUEST_METHOD'] = 'GET';
+$_GET = ['action' => 'status'];
+putenv('PHP_CALL_GRAPH_DB=' . $argv[1]);
+require $argv[2];
+PHP;
+    $process = proc_open([PHP_BINARY, '-r', $script, $file, dirname(__DIR__) . '/public/api.php'], [1 => ['pipe', 'w'], 2 => ['redirect', 1]], $output);
+    expect(is_resource($process), 'Could not query the index status.');
+    $json = stream_get_contents($output[1]);
+    fclose($output[1]);
+    expect(proc_close($process) === 0, 'Status request failed: ' . $json);
+
+    return json_decode($json, true, flags: JSON_THROW_ON_ERROR);
+};
+
 try {
+    expect($readStatus($out) === ['building' => false, 'version' => null], 'A missing index must have no version.');
+    expect(iterator_count(new FilesystemIterator($root)) === 0, 'Probing status must leave the directory untouched.');
+    $writer = SqliteWriter::acquire($out);
+    expect($readStatus($out) === ['building' => true, 'version' => null], 'A first build must be reported before a database exists.');
+    unset($writer);
+
     file_put_contents($root . '/Source.php', '<?php function source() {}');
     $vendors = new ComposerVendors($root, false);
     $args = [new CallGraph(), new ProjectIndex(), $vendors, $root, []];
     (new SqliteWriter())->write($out, ...$args);
     $writer = SqliteWriter::acquire($out);
     $writer->write($root . '/./graph.sqlite', ...$args);
+    expect(SqliteWriter::isWriting($out) && !SqliteWriter::isWriting($other), 'Only the requested output lock should be probed.');
     expectFailure(static fn () => $writer->write($other, ...$args), 'different output');
     expectFailure(static fn () => (new SqliteWriter())->write($out, ...$args), 'Another process is writing');
 
@@ -72,6 +95,8 @@ try {
     }
 
     $before = hash_file('sha256', $out);
+    $published = $readStatus($out);
+    expect(!$published['building'] && is_string($published['version']), 'An unlocked index must report its version.');
     $first = proc_open(
         [...$cli, "--out=$out", '--run', '', '--', PHP_BINARY, '-n', '-r', $script],
         [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['redirect', 1]],
@@ -84,6 +109,7 @@ try {
         $startup .= $line;
     }
     expect($line !== false, 'The first indexer did not reach its test command: ' . $startup);
+    expect($readStatus($out) === ['building' => true, 'version' => $published['version']], 'An in-progress build must preserve the previous version.');
 
     [$status, $output] = $run($out);
     expect($status !== 0 && str_contains($output, 'Another process is writing'), 'The competing writer must report contention: ' . $output);
@@ -97,9 +123,12 @@ try {
     fclose($pipes[1]);
     expect(proc_close($first) === 73, 'The first indexer must pass through the test command exit status.');
     $first = null;
+    expect($readStatus($out) === $published, 'A failed build must release the lock without changing the version.');
 
     [$status, $output] = $run($out);
     expect($status === 0 && is_file($out), 'A subsequent writer must acquire the lock after the first exits: ' . $output);
+    $updated = $readStatus($out);
+    expect(!$updated['building'] && $updated['version'] !== $published['version'], 'Replacing the index must change the version.');
 } finally {
     foreach ($pipes as $pipe) {
         if (is_resource($pipe)) {

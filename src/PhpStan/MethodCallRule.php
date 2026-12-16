@@ -7,6 +7,7 @@ namespace PhpCallGraph\PhpStan;
 use PHPStan\Analyser\Scope;
 use PHPStan\Rules\Rule;
 use PHPStan\Type\ObjectType;
+use PhpCallGraph\Symfony\ServiceLookup;
 use PhpParser\Node;
 use PhpParser\Node\Expr;
 use PhpParser\Node\Expr\MethodCall;
@@ -75,20 +76,11 @@ final class MethodCallRule implements Rule
 
     private function serviceType(Expr $receiver, Scope $scope): ?string
     {
-        if ($this->services === [] || !$receiver instanceof MethodCall
-            || !$receiver->name instanceof Node\Identifier || strcasecmp($receiver->name->toString(), 'get') !== 0
-        ) {
+        if ($this->services === [] || ($id = ServiceLookup::literalId($receiver)) === null) {
             return null;
         }
 
-        $argument = $receiver->args[0] ?? null;
-        if (!$argument instanceof Node\Arg || $argument->unpack || $argument->name !== null
-            || !$argument->value instanceof Node\Scalar\String_
-        ) {
-            return null;
-        }
-
-        $class = $this->services[$argument->value->value] ?? null;
+        $class = $this->services[$id] ?? null;
         $container = new ObjectType('Symfony\Component\DependencyInjection\ContainerInterface');
 
         return $class !== null && $container->isSuperTypeOf($scope->getType($receiver->var))->yes() ? $class : null;

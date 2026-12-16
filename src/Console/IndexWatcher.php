@@ -12,8 +12,10 @@ use RuntimeException;
 final class IndexWatcher
 {
     public const TEMPORARY_FAILURE = 75;
+    public const DISABLED = 76;
 
     private ?int $signal = null;
+    private float $nextConfigCheck = 0;
     /** @var array{fingerprint: string, vendors: ComposerVendors, files: ProjectFiles, configFiles: list<string>, phpHashes: ?array<string, string>} */
     public readonly array $snapshot;
 
@@ -24,6 +26,7 @@ final class IndexWatcher
         private readonly string $configFingerprint,
         MetadataCache $metadata,
         bool $useCache,
+        private readonly ?int $configCheckInterval = null,
     ) {
         $stop = function (int $signal): void {
             $this->signal = $signal;
@@ -80,6 +83,14 @@ final class IndexWatcher
     {
         if ($this->signal !== null) {
             throw new WatchStopped(code: $this->signal);
+        }
+
+        if ($this->configCheckInterval !== null && ($now = microtime(true)) >= $this->nextConfigCheck) {
+            $this->nextConfigCheck = $now + $this->configCheckInterval;
+
+            if (self::configFingerprint($this->configFiles) !== $this->configFingerprint) {
+                throw new RuntimeException('Project configuration changed during indexing. Retrying.', self::TEMPORARY_FAILURE);
+            }
         }
     }
 

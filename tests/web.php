@@ -145,6 +145,35 @@ SQL);
     expect($withoutEntries['entries'] === [] && $withoutEntries['highlighted'] === [] && count($withoutEntries['slice']->nodes) === 1,
         'A target without visible entries still has an overview.');
 
+    $db->exec(<<<'SQL'
+INSERT INTO methods VALUES
+ (13, 'Shared\Bridge::forward', 'Bridge.php', 1, 0, 0), (14, 'Shared\Split::run', 'Split.php', 1, 0, 0);
+INSERT INTO async VALUES
+ ('alpha',14,13,'Split.php',2,'split','alpha'), ('beta',13,3,'Bridge.php',2,'split','beta'),
+ ('beta',8,3,'Listener.php',8,'shortcut','beta');
+INSERT INTO entries VALUES ('alpha',14,'controller','split'), ('beta',8,'listener','alias'), ('beta',8,'listener','shared'),
+ ('',9,'command','unavailable');
+INSERT INTO unavailable VALUES ('alpha',9), ('beta',9);
+SQL);
+    $all = $shared->overview(3, 8);
+    expect($all['entries'] === $shared->entries(3, 8)['entries'], 'The overview and entry search merge the same routes.');
+    $listenerEntries = array_values(array_filter($all['entries'], static fn (array $entry): bool => $entry['id'] === 8));
+    expect(array_column($listenerEntries, 'label') === ['alias', 'shared']
+        && array_column($listenerEntries, 'apps') === [['beta'], ['alpha', 'beta']]
+        && array_column($listenerEntries, 'distance') === [1, 1], 'Labels remain distinct, app names are unique and distance is the minimum.');
+    expect(!isset($all['slice']->nodes['Shared\Split::run']) && !in_array('split', array_column($all['entries'], 'label'), true),
+        'An entry cannot combine async edges from two apps.');
+    [$alphaScope, $betaScope] = $all['scopes'];
+    $alphaPaths = $pairs(['slice' => $all['slice'], 'highlighted' => $alphaScope['highlighted']]);
+    $betaPaths = $pairs(['slice' => $all['slice'], 'highlighted' => $betaScope['highlighted']]);
+    expect($alphaScope['app'] === 'alpha' && $betaScope['app'] === 'beta' && $alphaPaths === $expected
+        && in_array(['Shared\Listener::run', 'Shared\Service::work', 'shortcut'], $betaPaths, true),
+        'Highlight indices retain the original app routes and their queues.');
+    expect(!in_array(['Alpha\Command::execute', 'Shared\Handler::__invoke', null], $pairs($all), true),
+        'An excluded static call stays contextual when another app has no applicable entry.');
+    expect($shared->overview(9, 8)['entries'] === [] && $shared->entries(9, 8)['entries'] === [],
+        'A target unavailable in all apps keeps a generic graph without entry points.');
+
     $db->exec('DELETE FROM apps');
     expect($shared->uniqueAppForMethod(4) === null, 'A project without app contexts keeps the general graph.');
 

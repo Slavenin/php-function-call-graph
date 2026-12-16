@@ -118,6 +118,9 @@ while true; do
         wait "$child"
         status=$?
         child=
+        if [[ $status == 76 ]]; then # IndexWatcher::DISABLED
+            exit 0
+        fi
         if [[ $status == 0 ]]; then
             previous=$current
             failed=

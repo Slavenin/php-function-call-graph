@@ -95,6 +95,7 @@ final class AnalyzeCommand extends Command
     private function build(InputInterface $input, OutputInterface $output): int
     {
         $worker = getenv('PHP_CALL_GRAPH_WATCH_WORKER') === '1';
+        $watchService = getenv('PHP_CALL_GRAPH_WATCH_SERVICE') === '1';
         $configPaths = ProjectConfig::watchPaths($input);
         $configFingerprint = $worker ? IndexWatcher::configFingerprint($configPaths) : '';
         $vendorOverride = $input->getOption('vendor-depth') !== null || $input->getOption('vendor-dir') !== null;
@@ -103,6 +104,19 @@ final class AnalyzeCommand extends Command
 
         try {
             $config = ProjectConfig::apply($input);
+
+            if ($watchService && !$config->watch['enabled']) {
+                $output->writeln('Watch is disabled in the YAML configuration.');
+
+                return $worker ? IndexWatcher::DISABLED : Command::SUCCESS;
+            }
+
+            if ($watchService && !getenv('PHP_CALL_GRAPH_PROJECT_DIR')) {
+                $output->writeln('<error>Watch requires PHP_CALL_GRAPH_PROJECT_DIR in Compose.</error>');
+
+                return Command::INVALID;
+            }
+
             $watch = $worker || ($input->getOption('watch') ?? $config->watch['enabled']);
 
             if (!$watch && $config->tests !== []) {
@@ -119,6 +133,16 @@ final class AnalyzeCommand extends Command
             $output->writeln('<error>Invalid project root.</error>');
 
             return Command::FAILURE;
+        }
+
+        if ($watchService) {
+            $projectMount = realpath(getenv('PHP_CALL_GRAPH_PROJECT_TARGET') ?: '/project');
+
+            if ($projectMount === false || ($projectRoot !== $projectMount && !str_starts_with($projectRoot, $projectMount . '/'))) {
+                $output->writeln('<error>The YAML project path must be inside the Compose project mount.</error>');
+
+                return Command::INVALID;
+            }
         }
 
         $format = strtolower($input->getOption('format') ?? '3d');
@@ -399,6 +423,7 @@ final class AnalyzeCommand extends Command
                     $configFingerprint,
                     $metadata,
                     $useCache,
+                    $watchService ? $config->watch['interval'] : null,
                 );
                 $report = $progress;
                 $progress = static function (string $event, array $context = []) use ($watcher, $report): void {

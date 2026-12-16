@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use PhpCallGraph\Output\Html3dRenderer;
 use PhpCallGraph\Output\JsonRenderer;
+use PhpCallGraph\Output\SqliteWriter;
 use PhpCallGraph\Web\AnalysisClient;
 use PhpCallGraph\Web\GraphReader;
 
@@ -52,6 +53,16 @@ if ($_SERVER['REQUEST_METHOD'] !== 'GET') {
 $engine = 'sqlite';
 try {
     $action = parameter('action');
+    $file = getenv('PHP_CALL_GRAPH_DB') ?: dirname(__DIR__) . '/var/graph/graph.sqlite';
+
+    if ($action === 'status') {
+        $building = SqliteWriter::isWriting($file);
+        clearstatcache(true, $file);
+        $stat = is_file($file) ? @stat($file) : false;
+        $version = $stat === false ? null : hash('sha256', implode(':', [$stat['dev'], $stat['ino'], $stat['size'], $stat['mtime']]));
+        json(['building' => $building, 'version' => $version]);
+        return;
+    }
 
     if (!in_array($action, ['apps', 'search', 'entries', 'path', 'neighbors', 'overview', 'diff'], true)) {
         throw new InvalidArgumentException('Неизвестный запрос.');
@@ -67,9 +78,7 @@ try {
     }
     $engine = $remote ? 'networkx' : 'sqlite';
     header('X-Graph-Engine: ' . $engine);
-    $reader = $remote ? null : new GraphReader(
-        getenv('PHP_CALL_GRAPH_DB') ?: dirname(__DIR__) . '/var/graph/graph.sqlite', $app, $vendor === 1,
-    );
+    $reader = $remote ? null : new GraphReader($file, $app, $vendor === 1);
 
     if ($action === 'apps') {
         json(['apps' => $reader->apps()]);
@@ -147,6 +156,10 @@ try {
         'highlighted' => $result['highlighted'],
         'truncated' => $result['truncated'],
     ] : [];
+
+    if (isset($result['scopes'])) {
+        $overview['scopes'] = $result['scopes'];
+    }
 
     if ($action === 'diff') {
         $overview += ['diff' => $result['diff'], 'changed' => $result['changed']];

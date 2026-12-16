@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 use PhpCallGraph\Analysis\ProjectIndex;
 use PhpCallGraph\Analysis\ProjectIndexer;
+use PhpCallGraph\Analysis\ComposerVendors;
+use PhpCallGraph\Cache\IndexCache;
+use PhpCallGraph\PhpStan\PhpStanCallCollector;
 
 require dirname(__DIR__) . '/vendor/autoload.php';
 
@@ -40,21 +43,26 @@ file_put_contents($project . '/GlobalProvider.php', '<?php function provide(): F
 file_put_contents($project . '/UsesProvider.php', '<?php namespace Fixture; function usesProvider(): void { provide()->save(); }');
 file_put_contents($project . '/composer.json', '{"name":"fixture/invalidation"}');
 
-$build = static function (bool $useCache = true, bool $commit = true) use ($project, $cacheDir): array {
+$build = static function (bool $useCache = true, bool $commit = true, array $services = []) use ($project, $cacheDir): array {
     $files = [];
     $rawLoads = null;
+    $messages = [];
     $indexer = new ProjectIndexer(guardedBuild: true);
     $index = $indexer->index(
         $project,
         false,
-        [],
-        static function (string $event, array $context = []) use (&$files, &$rawLoads): void {
+        $services,
+        static function (string $event, array $context = []) use (&$files, &$rawLoads, &$messages): void {
             if ($event === 'current') {
                 $files[] = basename($context['file']);
             }
 
             if ($event === 'message' && preg_match('/^Raw PHPStan cache: (\d+) files loaded$/', $context['message'], $matches)) {
                 $rawLoads = (int) $matches[1];
+            }
+
+            if ($event === 'message') {
+                $messages[] = $context['message'];
             }
         },
         useCache: $useCache,
@@ -65,7 +73,7 @@ $build = static function (bool $useCache = true, bool $commit = true) use ($proj
         $indexer->commitState();
     }
 
-    return [$index, $files, $rawLoads];
+    return [$index, $files, $rawLoads, $messages];
 };
 $snapshot = static fn (string $path): string => (new PDO('sqlite:' . $path))->query('SELECT payload FROM snapshot WHERE id = 1')->fetchColumn();
 $emitLegacy = static function (string $path, bool $withState) use ($snapshot): void {
@@ -231,6 +239,72 @@ try {
     expectSame(false, in_array('Dispatch.php', $rechecked, true), 'Adding an implementor keeps the original PHPStan call record');
     expectSame(['Fixture\Worker::work', 'Fixture\OtherWorker::work'], $targets($updated), 'Adding an implementor changes the original call’s targets');
     expectSame($allCalls($build(false)[0]), $allCalls($updated), 'Resolving cached calls after dispatch changes matches a clean build');
+
+    file_put_contents($project . '/ContainerInterface.php', '<?php namespace Symfony\Component\DependencyInjection; interface ContainerInterface { public function get(string $id): ?object; }');
+    $serviceCall = '<?php namespace Fixture; use Symfony\Component\DependencyInjection\ContainerInterface; function %s(ContainerInterface $container): void { %s; }';
+    file_put_contents($project . '/UsesService.php', sprintf($serviceCall, 'usesService', '$container->GET("orders.Handler")->save()'));
+    file_put_contents($project . '/UsesServiceCaller.php', sprintf($serviceCall, 'usesServiceCaller', 'usesService($container)'));
+    file_put_contents($project . '/UsesOtherService.php', sprintf($serviceCall, 'usesOtherService', '$container->get("orders.handler")->save()'));
+    file_put_contents($project . '/UsesNamedService.php', sprintf($serviceCall, 'usesNamedService', '$container->get(id: "orders.Handler")->save()'));
+    $otherService = ['orders.handler' => 'Fixture\Other'];
+    $firstService = $otherService + ['orders.Handler' => 'Fixture\First'];
+    $changedService = $otherService + ['orders.Handler' => 'Fixture\Other'];
+    $baseline = $build(services: $firstService)[0];
+    expectSame(['Fixture\First::save'], $saveCalls($baseline, 'Fixture\usesService()'), 'An unchanged literal lookup initially follows the original service');
+
+    // Rewrite the snapshot as the SQLite format keyed by the full map from the previous release.
+    $legacyMap = $firstService;
+    ksort($legacyMap);
+    $legacy = new IndexCache($project, true, ':' . sha1(serialize($legacyMap)), $cacheDir);
+    mkdir($legacy->directory());
+    $legacyDb = $legacy->directory() . '/index.sqlite';
+    $oldFiles = array_unique([...PhpStanCallCollector::analysisInputs($project), ...(new ComposerVendors($project, false))->analysisInputs()]);
+    sort($oldFiles, SORT_STRING);
+    $oldFingerprint = hash_init('sha256');
+    hash_update($oldFingerprint, serialize([PHP_VERSION, Composer\InstalledVersions::getReference('phpstan/phpstan'), null]));
+    foreach ($oldFiles as $file) {
+        hash_update($oldFingerprint, serialize([$file, is_file($file) ? hash_file('sha256', $file) : null]));
+    }
+    rename($dbPath, $legacyDb);
+    $oldState = json_decode($snapshot($legacyDb), true, flags: JSON_THROW_ON_ERROR);
+    $oldState = ['environment' => hash_final($oldFingerprint), 'files' => $oldState['files']];
+    $legacyConnection = new PDO('sqlite:' . $legacyDb);
+    $legacyConnection->prepare('UPDATE snapshot SET payload = ? WHERE id = 1')->execute([json_encode($oldState, JSON_THROW_ON_ERROR)]);
+    $legacyConnection->exec("DELETE FROM refs WHERE symbol LIKE 'service:%'");
+    unset($legacyConnection);
+    $originalSnapshot = $snapshot($legacyDb);
+
+    [, $rechecked] = $build(commit: false, services: $firstService);
+    expectSame([], $rechecked, 'An exact old SQLite snapshot migrates without rerunning PHPStan');
+    expectSame($originalSnapshot, $snapshot($legacyDb), 'Migration leaves the original SQLite snapshot available');
+    $verifyService = static function (array $services, array $expected, bool $commit = true) use ($build, $saveCalls, $allCalls): void {
+        [$index, $rechecked, , $messages] = $build(commit: $commit, services: $services);
+        sort($rechecked);
+        expectSame(['UsesService.php', 'UsesServiceCaller.php'], $rechecked, 'Service-only changes recheck the matching literal lookup and its dependent');
+        expectSame($expected, $saveCalls($index, 'Fixture\usesService()'), 'The unchanged caller follows the current service binding');
+        expectSame($allCalls($build(false, services: $services)[0]), $allCalls($index), 'Incremental service resolution matches a clean analysis');
+        expectSame(true, in_array('Cache invalidation: 1 Symfony service IDs changed, 1 referencing files plus dependents', $messages, true), 'Progress reports service invalidation');
+    };
+    $verifyService($changedService, ['Fixture\Other::save']);
+    $beforeRejection = $snapshot($dbPath);
+    $verifyService($otherService, [], false);
+    expectSame($beforeRejection, $snapshot($dbPath), 'Rejecting a changed service map leaves the previous snapshot and references published');
+    expectSame([], $build(services: $changedService)[1], 'A rejected map leaves a warm build for the previous map');
+    $verifyService($otherService, []);
+    $partial = new PDO('sqlite:' . $dbPath);
+    $partial->exec('PRAGMA foreign_keys = ON');
+    $partial->prepare('DELETE FROM files WHERE path = ?')->execute([$project . '/UsesService.php']);
+    unset($partial);
+    $verifyService($firstService, ['Fixture\First::save']);
+    expectSame([], $build(services: array_reverse($firstService, true))[1], 'Map order does not invalidate service callers');
+
+    // JSON-only caches can also live at the legacy map-specific path, with no lock file yet.
+    $emitLegacy($legacyDb, true);
+    unlink($legacy->directory() . '/.lock');
+    unlink($dbPath);
+    [, $rechecked] = $build(services: $firstService);
+    expectSame([], $rechecked, 'A version 7 JSON snapshot under the original signature still migrates without PHPStan');
+    expectSame(true, is_file($legacy->directory() . '/inputs.json'), 'Version 7 migration leaves source JSON available');
 
     file_put_contents($caller, '<?php function unfinished(');
 

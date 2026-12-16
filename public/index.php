@@ -20,15 +20,21 @@
     </svg>
     <span>Закрепить</span>
   </button>
+  <div id="graph-find"></div>
+  <select id="diff-group" aria-label="Группа изменений" hidden></select>
   <select id="diff-component" aria-label="Изменённые методы по классам" hidden></select>
   <div id="graph-count"></div>
+  <div id="index-status" hidden>
+    <span id="index-message" role="status"></span>
+    <button id="index-reload" type="button" hidden>Обновить</button>
+  </div>
 </header>
 <aside id="search-panel" aria-label="Поиск по графу вызовов" hidden>
   <p id="diff-summary" role="status"></p>
   <div id="app-scope" hidden>
     <label for="app">Приложение</label>
     <select id="app" disabled><option value="">Общий граф</option></select>
-    <p id="app-hint" hidden>Для поиска точек входа приложения выберите его в списке.</p>
+    <p id="app-hint" hidden>Общий граф показывает точки входа всех приложений.</p>
   </div>
   <label class="check"><input id="vendor" type="checkbox"> Показать vendor</label>
   <label for="target">Целевой метод</label>

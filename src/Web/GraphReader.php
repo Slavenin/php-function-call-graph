@@ -93,8 +93,21 @@ final class GraphReader
     public function entries(int $target, int $depth): array
     {
         $this->method($target);
-        [$distance, , $truncated] = $this->walk($target, $depth, reverse: true);
-        $entries = $this->entriesWithin($distance);
+        $apps = $this->app === '' ? $this->apps() : [];
+
+        if ($apps === []) {
+            [$distance, , $truncated] = $this->walk($target, $depth, reverse: true);
+            $entries = $this->entriesWithin($distance);
+        } else {
+            $entries = [];
+            $truncated = false;
+            foreach ($this->availableApps($target) as $app) {
+                [$distance, , $limited] = $this->walk($target, $depth, reverse: true, app: $app);
+                self::mergeEntries($entries, $this->entriesWithin($distance, $app), $app);
+                $truncated = $truncated || $limited;
+            }
+            $entries = self::sortEntries(array_values($entries));
+        }
 
         return [
             'entries' => array_slice($entries, 0, self::ENTRY_LIMIT),
@@ -103,7 +116,7 @@ final class GraphReader
     }
 
     /** @param array<int, int> $distance */
-    private function entriesWithin(array $distance): array
+    private function entriesWithin(array $distance, ?string $app = null): array
     {
         $entries = [];
         foreach (array_chunk(array_keys($distance), self::BATCH) as $ids) {
@@ -111,16 +124,42 @@ final class GraphReader
                 "SELECT DISTINCT m.id, m.name, m.vendor, e.kind, e.label FROM entries e JOIN methods m ON m.id = e.method
                  WHERE e.app IN ('', ?) AND e.method IN (" . self::placeholders($ids) . ')',
             );
-            $stmt->execute([$this->app, ...$ids]);
+            $stmt->execute([$app ?? $this->app, ...$ids]);
             foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $entry) {
                 $entries[] = $entry + ['distance' => $distance[$entry['id']]];
             }
         }
+        return self::sortEntries($entries);
+    }
+
+    private static function sortEntries(array $entries): array
+    {
         usort($entries, static fn (array $a, array $b): int =>
             [$a['distance'], $a['name'], $a['kind'], $a['label']] <=> [$b['distance'], $b['name'], $b['kind'], $b['label']],
         );
 
         return $entries;
+    }
+
+    private static function mergeEntries(array &$merged, array $entries, string $app): void
+    {
+        foreach ($entries as $entry) {
+            $key = serialize([$entry['id'], $entry['kind'], $entry['label']]);
+            $merged[$key] ??= $entry + ['apps' => []];
+            $merged[$key]['distance'] = min($merged[$key]['distance'], $entry['distance']);
+            $merged[$key]['apps'][] = $app;
+        }
+    }
+
+    /** @return list<string> */
+    private function availableApps(int $target): array
+    {
+        $stmt = $this->db->prepare("SELECT a.app FROM apps a WHERE a.app <> '' AND NOT EXISTS (
+            SELECT 1 FROM unavailable u WHERE u.app = a.app AND u.method = ?
+        ) ORDER BY a.app");
+        $stmt->execute([$target]);
+
+        return $stmt->fetchAll(PDO::FETCH_COLUMN);
     }
 
     /** @return array{slice: GraphSlice, truncated: bool, found: bool} */
@@ -160,20 +199,108 @@ final class GraphReader
         return ['slice' => $this->slice($targetNode['name'], array_keys($ids), $edges), 'truncated' => $truncated, 'found' => true];
     }
 
-    /** @return array{slice: GraphSlice, entries: list<array>, highlighted: list<int>, truncated: bool, found: bool} */
+    /** @return array{slice: GraphSlice, entries: list<array>, highlighted: list<int>, truncated: bool, found: bool, scopes?: list<array>} */
     public function overview(int $target, int $depth): array
     {
         $targetNode = $this->method($target);
+        $apps = $this->app === '' ? $this->apps() : [];
+        $available = $apps === [] ? [] : $this->availableApps($target);
+
+        if ($available !== []) {
+            return $this->allOverview($target, $depth, $targetNode['name'], $available);
+        }
+
         [$toTarget, , $reverseLimited, $incoming] = $this->walk(
             $target, $depth, reverse: true, collect: true, nodeLimit: self::OVERVIEW_NODES, edgeLimit: self::OVERVIEW_EDGES,
         );
         [, , $forwardLimited, $outgoing] = $this->walk(
             $target, $depth, reverse: false, collect: true, nodeLimit: self::OVERVIEW_NODES, edgeLimit: self::OVERVIEW_EDGES,
         );
-        $entries = $this->entriesWithin($toTarget);
+        $entries = $apps === [] ? $this->entriesWithin($toTarget) : [];
         $ids = array_fill_keys(array_keys($toTarget), true);
         $edges = $incoming;
         $fits = self::appendEdges($ids, $edges, $outgoing, self::OVERVIEW_NODES, self::OVERVIEW_EDGES);
+        return [
+            'slice' => $this->slice($targetNode['name'], array_keys($ids), $edges),
+            'entries' => $entries,
+            'highlighted' => self::highlight($entries, $incoming, $edges, $target, $toTarget, $depth),
+            'truncated' => $reverseLimited || $forwardLimited || !$fits,
+            'found' => true,
+        ];
+    }
+
+    private function allOverview(int $target, int $depth, string $name, array $apps): array
+    {
+        $ids = [$target => true];
+        $edges = $entries = $byApp = [];
+        $truncated = false;
+        foreach ($apps as $app) {
+            [, , $limited, $incoming] = $this->walk(
+                $target, $depth, reverse: true, collect: true, nodeLimit: self::OVERVIEW_NODES, edgeLimit: self::OVERVIEW_EDGES, app: $app,
+            );
+            [$distance, $retained, $clipped] = self::retainPaths($target, $incoming, true, $ids, $edges);
+            $localEntries = $this->entriesWithin($distance, $app);
+            self::mergeEntries($entries, $localEntries, $app);
+            $byApp[$app] = [$retained, self::highlight($localEntries, $retained, $retained, $target, $distance, $depth)];
+            $truncated = $truncated || $limited || $clipped;
+        }
+        foreach ([true, false] as $reverse) {
+            [, , $limited, $context] = $this->walk(
+                $target, $depth, reverse: $reverse, collect: true, nodeLimit: self::OVERVIEW_NODES, edgeLimit: self::OVERVIEW_EDGES,
+            );
+            $fits = self::appendEdges($ids, $edges, $context, self::OVERVIEW_NODES, self::OVERVIEW_EDGES);
+            $truncated = $truncated || $limited || !$fits;
+        }
+
+        $indices = array_flip(array_keys($edges));
+        $highlighted = $scopes = [];
+        foreach ($byApp as $app => [$incoming, $local]) {
+            [, , , $outgoing] = $this->walk(
+                $target, $depth, reverse: false, collect: true, nodeLimit: self::OVERVIEW_NODES, edgeLimit: self::OVERVIEW_EDGES, app: (string) $app,
+            );
+            [, $retained] = self::retainPaths($target, array_intersect_key($outgoing, $edges), false);
+            $keys = array_keys($incoming);
+            $local = array_map(static fn (int $offset): int => $indices[$keys[$offset]], $local);
+            $highlighted += array_fill_keys($local, true);
+            $members = array_values(array_intersect_key($indices, $incoming + $retained));
+            sort($local, SORT_NUMERIC);
+            $scopes[] = ['app' => (string) $app, 'edges' => $members, 'highlighted' => $local];
+        }
+        $highlighted = array_keys($highlighted);
+        sort($highlighted, SORT_NUMERIC);
+
+        return [
+            'slice' => $this->slice($name, array_keys($ids), $edges),
+            'entries' => self::sortEntries(array_values($entries)),
+            'highlighted' => $highlighted,
+            'scopes' => $scopes,
+            'truncated' => $truncated,
+            'found' => true,
+        ];
+    }
+
+    private static function retainPaths(int $target, array $rows, bool $reverse, ?array &$ids = null, ?array &$edges = null): array
+    {
+        $distance = [$target => 0];
+        $retained = [];
+        $clipped = false;
+        foreach ($rows as $key => $edge) {
+            [$method, $neighbor] = $reverse ? [$edge['src'], $edge['dst']] : [$edge['dst'], $edge['src']];
+
+            if (!isset($distance[$neighbor]) || ($ids !== null && !self::appendEdges($ids, $edges, [$key => $edge], self::OVERVIEW_NODES, self::OVERVIEW_EDGES))) {
+                $clipped = true;
+                continue;
+            }
+
+            $distance[$method] ??= $distance[$neighbor] + 1;
+            $retained[$key] = $edge;
+        }
+
+        return [$distance, $retained, $clipped];
+    }
+
+    private static function highlight(array $entries, array $incoming, array $edges, int $target, array $toTarget, int $depth): array
+    {
         $fromEntry = self::distancesFromEntries($entries, $incoming, $target, $depth);
         $highlighted = [];
         $offset = 0;
@@ -187,13 +314,7 @@ final class GraphReader
             ++$offset;
         }
 
-        return [
-            'slice' => $this->slice($targetNode['name'], array_keys($ids), $edges),
-            'entries' => $entries,
-            'highlighted' => $highlighted,
-            'truncated' => $reverseLimited || $forwardLimited || !$fits,
-            'found' => true,
-        ];
+        return $highlighted;
     }
 
     /** @return array<int, int> */
@@ -257,6 +378,7 @@ final class GraphReader
         bool $collect = false,
         ?int $nodeLimit = null,
         int $edgeLimit = self::EDGE_LIMIT,
+        ?string $app = null,
     ): array {
         $seen = [$target => 0];
         $frontier = [$target];
@@ -272,7 +394,7 @@ final class GraphReader
         for ($level = 0; $frontier !== [] && $level <= $depth; ++$level) {
             $following = [];
             foreach (array_chunk($frontier, self::BATCH) as $batch) {
-                foreach ($this->incident($batch, $reverse) as $edge) {
+                foreach ($this->incident($batch, $reverse, $app ?? $this->app) as $edge) {
                     $id = $edge[$endpoint];
 
                     if ($level === $depth) {
@@ -312,10 +434,10 @@ final class GraphReader
     }
 
     /** @param list<int> $ids */
-    private function incident(array $ids, bool $reverse): iterable
+    private function incident(array $ids, bool $reverse, string $app): iterable
     {
         [$from, $to] = $reverse ? ['dst', 'src'] : ['src', 'dst'];
-        $params = ['app' => $this->app];
+        $params = ['app' => $app];
         $marks = [];
         foreach ($ids as $index => $id) {
             $params['m' . $index] = $id;
@@ -430,6 +552,6 @@ final class GraphReader
 
     private static function edgeKey(array $edge): string
     {
-        return implode("\0", $edge);
+        return serialize($edge);
     }
 }

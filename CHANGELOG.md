@@ -1,3 +1,42 @@
+# PHP Call Graph 0.6.0
+
+## Branch changes
+
+- **Изменения ветки** shows related changes and their callers together. A
+  separate menu lists disconnected groups.
+- The selected method is red. Other methods in the diff are gold. Selecting
+  another method in the same group moves the camera without reloading the
+  graph.
+- Dashed lines connect isolated changes to other changed methods in the same
+  class. They do not count as calls or participate in path searches.
+
+## Graph navigation
+
+- **Найти на графе** highlights visible nodes by method, route or queue name
+  and shows the number of matches.
+- Clicking a node highlights all shortest directed paths between it and the
+  target. Path searches respect filters and application boundaries.
+- The general graph lists entry points across applications. The indexer also
+  reads Symfony event listeners registered through `addListener` in the
+  compiled container.
+
+## Incremental indexing
+
+- Branches share an analysis cache. Changes to Symfony service bindings trigger
+  a recheck of matching literal service lookups and their dependents.
+- Docker Compose starts `watch` with `web`. When watch mode is disabled, the
+  worker exits. The explorer and PhpStorm show when indexing is in progress and
+  offer a refresh when the new graph is ready.
+
+## Upgrading from 0.5.0
+
+`docker compose up -d --build web` rebuilds the analysis and watch services.
+Background indexing requires `watch.enabled: true` in `call-graph.local.yaml`
+and an absolute host path in `PHP_CALL_GRAPH_PROJECT_DIR` in `.env`. For a
+one-time index update, the command is `pcg --no-watch --no-run`.
+
+[Branch changes](README.md#branch-changes) · [Изменения ветки](README.ru.md#изменения-ветки)
+
 # PHP Call Graph 0.5.0
 
 ## Graph navigation and rendering

@@ -45,7 +45,7 @@ class Graph:
         self.changed_methods = []
         self.implementations = defaultdict(list)
         self._count_scope = None
-        self._node_counts = {}
+        self._diff_stats = {}
 
         for method, name, file, line, vendor, infra in cursor.execute(
             "SELECT id, name, file, line, vendor, infra FROM methods"
@@ -118,6 +118,14 @@ class Graph:
                 raise LookupError("Метод отсутствует в выбранном графе.")
 
         scope = (app, vendor, hidden)
+        if not app and self.apps and action in {"entries", "overview"}:
+            scopes = [(name, vendor, self.unavailable.get(name, ())) for name in sorted(self.apps)
+                      if target not in self.unavailable.get(name, ())]
+            if action == "entries":
+                return self._all_entries(target, depth, scopes)
+            if scopes:
+                return self._all_overview(target, depth, scope, scopes)
+
         if action == "path":
             distance, edges, truncated = self._walk(target, depth, scope, reverse=True, stop=start)
             if start not in distance:
@@ -143,16 +151,74 @@ class Graph:
         fits = self._merge(ids, edges, second_edges, limits)
         result = self._slice(target, ids, edges, True, truncated or limited or not fits)
         if overview:
-            entries = self._entries_within(primary, app)
+            entries = self._entries_within(primary, app) if app or not self.apps else []
             result.update(entries=entries, highlighted=self._highlight(entries, first_edges, edges, target, primary, depth))
         return result
+
+    def _all_entries(self, target, depth, scopes):
+        merged = {}
+        truncated = False
+        for scope in scopes:
+            distance, _, limited = self._walk(target, depth, scope, reverse=True)
+            self._merge_entries(merged, self._entries_within(distance, scope[0]), scope[0])
+            truncated = truncated or limited
+        entries = self._sort_entries(merged.values())
+        return {"entries": entries[:ENTRY_LIMIT], "truncated": truncated or len(entries) > ENTRY_LIMIT}
+
+    def _all_overview(self, target, depth, general, scopes):
+        ids = {target: None}
+        edges = {}
+        merged = {}
+        by_app = []
+        truncated = False
+        for scope in scopes:
+            _, incoming, limited = self._walk(target, depth, scope, reverse=True, limits=OVERVIEW_LIMIT)
+            to_target, retained, clipped = self._retain_paths(target, incoming, reverse=True, union=(ids, edges))
+            entries = self._entries_within(to_target, scope[0])
+            self._merge_entries(merged, entries, scope[0])
+            by_app.append((scope, retained, self._highlight(entries, retained, retained, target, to_target, depth)))
+            truncated = truncated or limited or clipped
+
+        _, general_incoming, limited = self._walk(target, depth, general, reverse=True, limits=OVERVIEW_LIMIT)
+        fits = self._merge(ids, edges, general_incoming, OVERVIEW_LIMIT)
+        truncated = truncated or limited or not fits
+        _, outgoing, limited = self._walk(target, depth, general, reverse=False, limits=OVERVIEW_LIMIT)
+        fits = self._merge(ids, edges, outgoing, OVERVIEW_LIMIT)
+        result = self._slice(target, ids, edges, True, truncated or limited or not fits)
+        indices = {edge: index for index, edge in enumerate(edges)}
+        memberships = []
+        highlighted = set()
+        for scope, incoming, local_highlights in by_app:
+            ordered_incoming = list(incoming)
+            _, outgoing, _ = self._walk(target, depth, scope, reverse=False, limits=OVERVIEW_LIMIT)
+            _, retained, _ = self._retain_paths(target, (edge for edge in outgoing if edge in indices), reverse=False)
+            local = sorted(indices[ordered_incoming[index]] for index in local_highlights)
+            highlighted.update(local)
+            memberships.append(dict(app=scope[0], edges=sorted({indices[edge] for edge in [*incoming, *retained]}),
+                                    highlighted=local))
+        return result | dict(entries=self._sort_entries(merged.values()), highlighted=sorted(highlighted), scopes=memberships)
+
+    @staticmethod
+    def _retain_paths(target, rows, *, reverse, union=None):
+        distance = {target: 0}
+        retained = {}
+        clipped = False
+        for edge in rows:
+            method, neighbor = (edge.src, edge.dst) if reverse else (edge.dst, edge.src)
+            if neighbor not in distance or (union is not None and not Graph._merge(*union, [edge], OVERVIEW_LIMIT)):
+                clipped = True
+                continue
+            distance.setdefault(method, distance[neighbor] + 1)
+            retained[edge] = None
+        return distance, retained, clipped
 
     def diff(self, depth: int, app: str, vendor: bool, component: int, diff_method: str = "") -> dict:
         if app and app not in self.apps:
             raise LookupError("Приложение отсутствует в индексе.")
         hidden = self.unavailable.get(app, ()) if app else ()
         seeds = [method for method in self.changed_methods if method not in hidden and (vendor or method not in self.vendors)]
-        info = dict(self.branch_diff, count=len(seeds), components=[], selected=0, method=None, catalogTruncated=False)
+        info = dict(self.branch_diff, count=len(seeds), components=[], selected=0, method=None,
+                    catalogTruncated=False, classLinks=[])
         if not seeds:
             if diff_method:
                 info["missingMethod"] = diff_method
@@ -164,9 +230,22 @@ class Graph:
         if requested is not None and requested not in changed_seeds:
             changed_seeds[-1] = requested
         catalog_nodes, catalog_edges, catalog_truncated = self._diff_callers(changed_seeds, depth, scope)
+
+        count_scope = (depth, app, vendor)
+        if self._count_scope != count_scope:
+            self._diff_stats.clear()
+            self._count_scope = count_scope
+        for seed in changed_seeds:
+            if seed not in self._diff_stats:
+                nodes, links, _ = self._diff_callers([seed], depth, scope)
+                self._diff_stats[seed] = (self._visual_node_count(nodes, links), bool(links))
+        info["nodeCounts"] = {self.method_name(seed): self._diff_stats[seed][0] for seed in changed_seeds}
+
         graph = nx.Graph()
         graph.add_nodes_from(catalog_nodes)
         graph.add_edges_from((edge.src, edge.dst) for edge in catalog_edges)
+        class_links = self._diff_class_links(graph, changed_seeds, catalog_truncated)
+        graph.add_edges_from(class_links)
         groups = list(nx.connected_components(graph))
         owner = {method: index for index, group in enumerate(groups) for method in group}
         changed = defaultdict(list)
@@ -182,27 +261,19 @@ class Graph:
             members = [self.method_name(method) for method in changed[group]]
             info["components"].append(dict(name=members[0], changed=len(members), nodes=len(groups[group]), methods=members))
 
-        missing = bool(diff_method) and requested is None
-        count_scope = (depth, app, vendor)
-        if self._count_scope != count_scope:
-            self._node_counts.clear()
-            self._count_scope = count_scope
-        if not missing:
-            focus = requested if requested is not None else changed[order[info["selected"]]][0]
-            info["method"] = self.method_name(focus)
-            # A large branch-wide catalog must not consume the selected method's caller budget.
-            distance, edges, truncated = self._diff_callers([focus], depth, scope)
-            self._node_counts[focus] = self._visual_node_count(distance, edges)
-        for seed in changed_seeds:
-            if seed not in self._node_counts:
-                nodes, links, _ = self._diff_callers([seed], depth, scope)
-                self._node_counts[seed] = self._visual_node_count(nodes, links)
-        info["nodeCounts"] = {self.method_name(seed): self._node_counts[seed] for seed in changed_seeds}
-
-        if missing:
+        if diff_method and requested is None:
             info["missingMethod"] = diff_method
             return self._slice(None, [], [], False, False) | dict(entries=[], highlighted=[], changed=[], diff=info)
 
+        selected_group = order[info["selected"]]
+        roots = changed[selected_group]
+        focus = requested if requested is not None else roots[0]
+        info["method"] = self.method_name(focus)
+        info["classLinks"] = [
+            [self.method_name(src), self.method_name(dst)] for src, dst in class_links if owner[src] == selected_group
+        ]
+        # The catalog walk may have spent its budget on other groups.
+        distance, edges, truncated = self._diff_callers(roots, depth, scope)
         result = self._slice(focus, distance, edges, True, truncated)
         return result | dict(
             entries=self._entries_within(distance, app),
@@ -210,6 +281,27 @@ class Graph:
             changed=[self.method_name(method) for method in seeds if method in distance],
             diff=info,
         )
+
+    def _diff_class_links(self, graph, seeds, catalog_truncated):
+        classes = defaultdict(list)
+        for seed in seeds:
+            class_name, separator, _ = self.method_name(seed).rpartition("::")
+            if separator:
+                classes[class_name].append(seed)
+
+        pairs = []
+        for methods in classes.values():
+            connected = []
+            isolated = []
+            for method in sorted(methods, key=self.method_name):
+                if graph.degree(method) or (catalog_truncated and self._diff_stats[method][1]):
+                    connected.append(method)
+                else:
+                    isolated.append(method)
+            if isolated:
+                peer = (connected or isolated)[0]
+                pairs.extend((method, peer) for method in isolated if method != peer)
+        return pairs
 
     @staticmethod
     def _visual_node_count(nodes, edges):
@@ -309,7 +401,19 @@ class Graph:
             for kind, label in labels:
                 data = self.graph.nodes[method]
                 entries.append(dict(id=method, name=data["name"], vendor=data["vendor"], kind=kind, label=label, distance=steps))
+        return self._sort_entries(entries)
+
+    @staticmethod
+    def _sort_entries(entries):
         return sorted(entries, key=lambda entry: (entry["distance"], entry["name"], entry["kind"], entry["label"]))
+
+    @staticmethod
+    def _merge_entries(merged, entries, app):
+        for entry in entries:
+            key = entry["id"], entry["kind"], entry["label"]
+            match = merged.setdefault(key, dict(entry, apps=[]))
+            match["distance"] = min(match["distance"], entry["distance"])
+            match["apps"].append(app)
 
     @staticmethod
     def _merge(ids, edges, rows, limits):

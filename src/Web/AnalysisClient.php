@@ -82,6 +82,10 @@ final class AnalysisClient
             $result['highlighted'] = self::listField($data, 'highlighted');
         }
 
+        if ($action === 'overview' && array_key_exists('scopes', $data)) {
+            $result['scopes'] = self::listField($data, 'scopes');
+        }
+
         if ($action === 'diff') {
             if (!is_array($data['diff'] ?? null)) {
                 throw new RuntimeException('The analysis response lacks branch diff information.');

@@ -11,6 +11,7 @@ use PhpCallGraph\PhpStan\CallRecord;
 use PhpCallGraph\PhpStan\PhpStanCallCollector;
 use PhpCallGraph\Support\PhpName;
 use PhpCallGraph\Symfony\ProxyCallSites;
+use PhpCallGraph\Symfony\ServiceLookup;
 use PhpParser\Error;
 use PhpParser\Node;
 use PhpParser\Node\Expr;
@@ -76,21 +77,32 @@ final class ProjectIndexer
         $this->pendingCache = null;
         $services = $containerMap;
         ksort($containerMap);
+        $options = ($includeVendor ? 'v' : '') . ($includeTests ? 't' : '');
         $cache = new IndexCache(
             $projectRoot,
             $useCache,
-            ($includeVendor ? 'v' : '') . ($includeTests ? 't' : '') . ':' . sha1(serialize($containerMap)),
+            $options . ':project',
             $cacheDir,
         );
+        $legacy = new IndexCache($projectRoot, $useCache, $options . ':' . sha1(serialize($containerMap)), $cacheDir);
+        $serviceReferences = [];
+        foreach ($containerMap as $id => $class) {
+            $serviceReferences[ServiceLookup::referenceKey((string) $id)] = $class;
+        }
+        ksort($serviceReferences);
 
         $vendors ??= new ComposerVendors($projectRoot, $includeTests, $vendorDir, new MetadataCache($useCache, $cacheDir));
         $files = ($projectFiles ?? ProjectFiles::discover($projectRoot, $includeTests, $vendors->excludedPaths()))->php;
         $progress?->__invoke('message', ['message' => sprintf('Discovered %d PHP files', count($files))]);
-        $cache->start($files);
+        $cache->start($files, $legacy, $serviceReferences);
+
+        if ($useCache && !$cache->enabled()) {
+            $progress?->__invoke('message', ['message' => 'Analysis cache unavailable; analyzing without cache']);
+        }
         $gcWasEnabled = gc_enabled();
 
         try {
-            return $this->build($projectRoot, $includeVendor, $containerMap, $services, $progress, $vendorDepth, $vendorDir, $target, $vendors, $files, $phpHashes, $afterAnalysis, $cache);
+            return $this->build($projectRoot, $includeVendor, $containerMap, $services, $progress, $vendorDepth, $vendorDir, $target, $vendors, $files, $phpHashes, $afterAnalysis, $cache, $serviceReferences);
         } catch (\PDOException|\JsonException $error) {
             if (!$cache->enabled()) {
                 throw $error;
@@ -103,7 +115,7 @@ final class ProjectIndexer
             }
             $progress?->__invoke('message', ['message' => 'Could not use analysis cache: ' . $error->getMessage()]);
 
-            return $this->build($projectRoot, $includeVendor, $containerMap, $services, $progress, $vendorDepth, $vendorDir, $target, $vendors, $files, $phpHashes, $afterAnalysis, new IndexCache($projectRoot, false));
+            return $this->build($projectRoot, $includeVendor, $containerMap, $services, $progress, $vendorDepth, $vendorDir, $target, $vendors, $files, $phpHashes, $afterAnalysis, new IndexCache($projectRoot, false), []);
         } finally {
             if ($this->pendingCache !== $cache) {
                 $cache->finish();
@@ -125,24 +137,54 @@ final class ProjectIndexer
         ?array $phpHashes,
         ?callable $afterAnalysis,
         IndexCache $cache,
+        array $serviceReferences,
     ): ProjectIndex {
         $index = new ProjectIndex($services, $cache);
         $parser = (new ParserFactory())->createForHostVersion();
         $useCache = $cache->enabled();
-        $environment = $useCache ? $this->environmentFingerprint($projectRoot, $vendors, $vendorDir) : '';
+        $configFiles = $useCache ? PhpStanCallCollector::analysisInputs($projectRoot) : [];
+        $inputs = $useCache ? [
+            'PHP or PHPStan version' => [PHP_VERSION, InstalledVersions::getReference('phpstan/phpstan')],
+            'PHPStan configuration' => $this->inputHashes($configFiles),
+            'root Composer inputs' => $this->inputHashes($vendors->rootAnalysisInputs()),
+        ] : [];
+        $environment = hash('sha256', serialize($inputs));
         $previousState = $cache->state();
         $previousFiles = $previousState['files'] ?? [];
         $deleted = array_diff_key($previousFiles, array_fill_keys($files, true));
         $changed = array_fill_keys(array_keys($deleted), true);
-        $rebuild = $previousState !== null
-            ? $environment !== $previousState['environment']
-            : $cache->hasDeletedLegacyEntries();
+        $legacyServices = $useCache && !isset($previousState['services']) ? $cache->legacyServices() : null;
+        $previousServices = $previousState['services'] ?? $legacyServices ?? $serviceReferences;
+        $serviceChanges = self::changedKeys($previousServices, $serviceReferences);
+        $rebuildReason = null;
+
+        if (isset($previousState['inputs'])) {
+            $changedInputs = self::changedKeys($previousState['inputs'], $inputs);
+            $reason = [];
+            foreach ($changedInputs as $input) {
+                if ($input === 'PHP or PHPStan version') {
+                    $reason[] = $input;
+                    continue;
+                }
+                $paths = self::changedKeys($previousState['inputs'][$input] ?? [], $inputs[$input] ?? []);
+                $visiblePaths = array_slice($paths, 0, 5);
+                $suffix = count($paths) > count($visiblePaths) ? sprintf(', +%d more', count($paths) - count($visiblePaths)) : '';
+                $reason[] = $input . ' (' . implode(', ', $visiblePaths) . $suffix . ')';
+            }
+            $rebuildReason = $reason === [] ? null : implode(', ', $reason);
+        } elseif ($previousState !== null) {
+            $oldEnvironment = $this->legacyEnvironmentFingerprint($configFiles, $vendors, $vendorDir);
+            $rebuildReason = $oldEnvironment === $previousState['environment'] ? null : 'legacy analysis environment changed';
+        } elseif ($cache->hasDeletedLegacyEntries()) {
+            $rebuildReason = 'legacy cache contains deleted sources without dependency information';
+        }
         $state = [];
         $declarations = [];
         $ready = [];
         $dirty = [];
         $cached = [];
         $references = [];
+        $backfilled = [];
         $jobs = [];
 
         $entries = $cache->declarations();
@@ -169,6 +211,16 @@ final class ProjectIndexer
                 $jobs[$file] = [$entry['callCount'], $entry['seeds']];
                 $ready[$file] = $cached[$file] = true;
                 $state[$file] = ['hash' => $hash, 'symbols' => $previous['symbols'] ?? null, 'generation' => $generation];
+
+                if ($legacyServices !== null && $rebuildReason === null) {
+                    $serviceKeys = $this->legacyServiceReferences($parser, $file);
+
+                    if ($serviceKeys === null) {
+                        $dirty[$file] = true;
+                    } elseif ($serviceKeys !== []) {
+                        $backfilled[$file] = $serviceKeys;
+                    }
+                }
 
                 if ($entry['proxyFacts'] !== null) {
                     $index->proxyFacts[$file] = $entry['proxyFacts'];
@@ -200,7 +252,9 @@ final class ProjectIndexer
 
             if ($useCache && ($previousState === null || ($previous['hash'] ?? null) !== $hash)) {
                 $changed[$file] = true;
-                $rebuild = $rebuild || $previousState === null;
+                if ($previousState === null && $legacyServices !== null) {
+                    $rebuildReason ??= 'legacy cache has changed sources without a dependency snapshot';
+                }
             }
             $state[$file] = ['hash' => $hash, 'symbols' => $symbols, 'generation' => ''];
             unset($stmts, $declared, $fileSymbols);
@@ -209,12 +263,34 @@ final class ProjectIndexer
         unset($entries, $row, $entry);
         $progress?->__invoke('finish', ['phase' => 'Pass 1/2: declarations']);
 
-        if ($rebuild) {
+        if ($rebuildReason !== null) {
             $dirty += $ready;
-        } elseif ($changed !== []) {
+            $progress?->__invoke('message', ['message' => 'Cache invalidation: ' . $rebuildReason . ' (all project files)']);
+        } else {
+            if ($serviceChanges !== []) {
+                $serviceUsers = $cache->symbolUsers($serviceChanges, includeUnknown: false);
+                foreach ($backfilled as $file => $serviceKeys) {
+                    if (array_intersect($serviceKeys, $serviceChanges) !== []) {
+                        $serviceUsers[$file] = true;
+                    }
+                }
+                foreach ($references as $file => $fileReferences) {
+                    if (array_intersect(explode("\n", $fileReferences), $serviceChanges) !== []) {
+                        $serviceUsers[$file] = true;
+                    }
+                }
+                $progress?->__invoke('message', ['message' => sprintf('Cache invalidation: %d Symfony service IDs changed, %d referencing files plus dependents', count($serviceChanges), count($serviceUsers))]);
+            }
+
             $symbols = $this->changedSymbols($changed, $previousFiles, $state);
             $changed += $symbols === null ? $cached : $cache->symbolUsers($symbols);
-            $dirty += $cache->dependentFiles(array_keys($changed));
+            $dirty += $cache->dependentFiles(array_keys($changed + ($serviceUsers ?? [])));
+        }
+
+        if ($legacyServices !== null) {
+            $progress?->__invoke('message', ['message' => sprintf('Analysis cache migration: %d cached files with literal Symfony service references', count($backfilled))]);
+        } elseif ($useCache && $previousState === null && $cached === []) {
+            $progress?->__invoke('message', ['message' => 'Analysis cache miss: no project snapshot']);
         }
         $toAnalyze = array_keys(array_intersect_key($ready, $dirty));
         $declarations = array_intersect_key($declarations, $dirty);
@@ -286,6 +362,21 @@ final class ProjectIndexer
         $resolvedWrites = [];
         $vendorScopes = [];
         $deep = $includeVendor && $vendorDepth > 1;
+        $shallow = $includeVendor && $vendorDepth === 1 && $vendors->targetScopes() !== [];
+        $composerScopes = [];
+
+        if ($useCache && $shallow) {
+            foreach ($vendors->targetScopes() as $scope) {
+                $composerScopes[$scope] = hash('sha256', serialize($this->inputHashes($vendors->scopeInputs($scope))));
+            }
+            ksort($composerScopes);
+
+            if (isset($previousState['composerScopes']) && $previousState['composerScopes'] !== []) {
+                foreach (self::changedKeys($previousState['composerScopes'], $composerScopes) as $scope) {
+                    $progress?->__invoke('message', ['message' => 'Composer inputs changed for call resolution: ' . $scope]);
+                }
+            }
+        }
 
         if ($includeVendor && $vendorDepth > 0) {
             $vendorCache = new IndexCache($projectRoot, $useCache, 'vendor-declarations', $cache->baseDirectory());
@@ -294,9 +385,9 @@ final class ProjectIndexer
             try {
                 $vendorCache->begin();
 
-                if ($vendorDepth === 1 && count($vendors->targetScopes()) > 1) {
+                if ($shallow) {
                     $dispatch = $useCache ? $this->dispatchFingerprint($environment, $index->classes, $index->methods) : null;
-                    $this->indexVendorLeaves($index, $parser, $vendors, $vendorCache, $projectRoot, $files, $jobs, $recordsByFile, $target, $progress, $dispatch, $state, $resolvedWrites);
+                    $this->indexVendorLeaves($index, $parser, $vendors, $vendorCache, $projectRoot, $files, $jobs, $recordsByFile, $target, $progress, $dispatch, $state, $composerScopes, $resolvedWrites);
                 } else {
                     $frontier = [];
 
@@ -326,7 +417,7 @@ final class ProjectIndexer
             }
         }
 
-        if (!$includeVendor || $vendorDepth !== 1 || count($vendors->targetScopes()) <= 1) {
+        if (!$shallow) {
             $dispatch = $useCache && !$deep
                 ? $this->dispatchFingerprint(serialize([$environment, $vendorScopes]), $index->classes, $index->methods)
                 : null;
@@ -335,7 +426,8 @@ final class ProjectIndexer
 
         if ($useCache) {
             $progress?->__invoke('message', ['message' => sprintf('Raw PHPStan cache: %d files loaded', $cache->loadedCalls())]);
-            $stateChanged = $previousState !== ['environment' => $environment, 'files' => $state];
+            $snapshot = ['environment' => $environment, 'files' => $state, 'inputs' => $inputs, 'services' => $serviceReferences, 'composerScopes' => $composerScopes];
+            $stateChanged = $previousState !== $snapshot;
 
             if ($stateChanged || $completed !== [] || $resolvedWrites !== []) {
                 $cache->begin();
@@ -351,12 +443,15 @@ final class ProjectIndexer
                         $dependencies[$file], $state[$file]['generation'], $references[$file] ?? null,
                     );
                 }
+                foreach ($backfilled as $file => $serviceKeys) {
+                    $cache->addReferences($file, $serviceKeys);
+                }
                 foreach ($resolvedWrites as $scope => [$fingerprint, $rows]) {
                     $cache->putResolvedCalls($scope, $fingerprint, $rows);
                 }
 
                 if ($stateChanged) {
-                    $cache->putState($environment, $state);
+                    $cache->putState($snapshot);
                 }
 
                 if ($this->guardedBuild) {
@@ -393,18 +488,74 @@ final class ProjectIndexer
         return hash_final($hash);
     }
 
-    private function environmentFingerprint(string $projectRoot, ComposerVendors $vendors, ?string $vendorDir): string
+    /** @param list<string> $files @return array<string, ?string> */
+    private function inputHashes(array $files): array
     {
-        $files = array_unique([...$vendors->analysisInputs(), ...PhpStanCallCollector::analysisInputs($projectRoot)]);
+        $files = array_unique($files);
         sort($files, SORT_STRING);
-        $fingerprint = hash_init('sha256');
-        hash_update($fingerprint, serialize([PHP_VERSION, InstalledVersions::getReference('phpstan/phpstan'), $vendorDir]));
+        $hashes = [];
+
         foreach ($files as $file) {
             clearstatcache(true, $file);
-            hash_update($fingerprint, serialize([$file, is_file($file) ? (hash_file('sha256', $file) ?: null) : null]));
+            $hashes[$file] = is_file($file) ? (hash_file('sha256', $file) ?: null) : null;
+        }
+
+        return $hashes;
+    }
+
+    private function legacyEnvironmentFingerprint(array $configFiles, ComposerVendors $vendors, ?string $vendorDir): string
+    {
+        $fingerprint = hash_init('sha256');
+        hash_update($fingerprint, serialize([PHP_VERSION, InstalledVersions::getReference('phpstan/phpstan'), $vendorDir]));
+        foreach ($this->inputHashes([...$vendors->analysisInputs(), ...$configFiles]) as $file => $hash) {
+            hash_update($fingerprint, serialize([$file, $hash]));
         }
 
         return hash_final($fingerprint);
+    }
+
+    /** @return list<string> */
+    private static function changedKeys(array $before, array $after): array
+    {
+        $changed = array_diff_key($before, $after);
+        foreach ($after as $key => $value) {
+            if (!array_key_exists($key, $before) || $before[$key] !== $value) {
+                $changed[$key] = $value;
+            }
+        }
+
+        return array_keys($changed);
+    }
+
+    /** @return ?list<string> */
+    private function legacyServiceReferences(Parser $parser, string $file): ?array
+    {
+        $source = @file_get_contents($file);
+
+        if ($source === false) {
+            return null;
+        }
+
+        if (stripos($source, 'get') === false) {
+            return [];
+        }
+
+        try {
+            $stmts = $parser->parse($source);
+        } catch (Error) {
+            return null;
+        }
+
+        $references = [];
+        foreach ((new NodeFinder())->findInstanceOf($stmts ?? [], Expr\MethodCall::class) as $call) {
+            $reference = FileSymbols::serviceReference($call);
+
+            if ($reference !== null) {
+                $references[$reference] = true;
+            }
+        }
+
+        return array_keys($references);
     }
 
     /** @return ?list<string> Null when a legacy snapshot lacks symbol fingerprints. */
@@ -433,7 +584,7 @@ final class ProjectIndexer
      * @param array<string, list<CallRecord>> $recordsByFile
      * @param null|callable(string, array<string, mixed>): void $progress
      */
-    private function indexVendorLeaves(ProjectIndex $index, Parser $parser, ComposerVendors $vendors, IndexCache $vendorCache, string $projectRoot, array $files, array $jobs, array $recordsByFile, ?string $target, ?callable $progress, ?string $dispatch, array $state, array &$writes): void
+    private function indexVendorLeaves(ProjectIndex $index, Parser $parser, ComposerVendors $vendors, IndexCache $vendorCache, string $projectRoot, array $files, array $jobs, array $recordsByFile, ?string $target, ?callable $progress, ?string $dispatch, array $state, array $composerScopes, array &$writes): void
     {
         $groups = [];
         $variants = [];
@@ -480,7 +631,7 @@ final class ProjectIndexer
             }
 
             $fingerprint = $dispatch === null ? null : $this->dispatchFingerprint(
-                serialize([$dispatch, $bindings, $aliases]),
+                serialize([$dispatch, $bindings, $aliases, $composerScopes[$scope] ?? null]),
                 $classes,
                 $methods,
             );

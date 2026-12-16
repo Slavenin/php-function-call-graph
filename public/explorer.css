@@ -5,9 +5,20 @@ body.search-open { grid-template-columns: minmax(290px, 340px) minmax(0, 1fr); }
 .panel-buttons { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 10px;
   background: #101f30; border-bottom: 1px solid #253951; }
 .panel-buttons button { padding: 5px 10px; }
+#graph-find:empty { display: none; }
+#graph-find { flex: 0 1 clamp(202px, 22vw, 340px); min-width: min(185px, 100%); }
+#graphFind { display: flex; align-items: center; background: #172d44; border: 1px solid #314861; border-radius: 6px; }
+#graphFind:focus-within { border-color: #6dd9ef; }
+#graphFind input { padding: 5px 8px; border: 0; outline: none; color-scheme: dark; }
+#graphFind output { padding-right: 8px; color: #c4fa6b; font-size: 12px; white-space: nowrap; }
+#graphFind output:empty { display: none; }
+#graphFind output.miss { color: #ffad99; }
 #diff-component { width: min(100%, 22em); padding: 5px 8px; }
+#diff-group { width: auto; max-width: 100%; padding: 5px 8px; }
 #graph-count { color: #b3cde4; font-size: 12px; }
 #graph-count:empty, #diff-summary:empty { display: none; }
+#index-status { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; color: #b3cde4; font-size: 12px; }
+#index-message.loading::before { flex-shrink: 0; }
 #lock-toggle { display: inline-flex; align-items: center; gap: 5px; }
 #lock-toggle svg { width: 16px; height: 16px; }
 #lock-toggle[aria-pressed=false] .lock-closed, #lock-toggle[aria-pressed=true] .lock-open { display: none; }

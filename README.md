@@ -60,14 +60,15 @@ pcg() {
     -e PHP_CALL_GRAPH_CACHE_DIR=/app/var/cache -v "$PROJECT:/project:ro" php \
     php -d memory_limit=2G bin/php-call-graph "$@"
 }
-pcg --no-run
+pcg --no-watch --no-run
 docker compose up -d --build web
 ```
 
 The [web explorer](http://127.0.0.1:8094/) supports searches by class or method
 name. The sample project includes `OrderService::checkout`. After a code change,
-`pcg --no-run` updates the index using existing test snapshots. Reloading the
-page shows the updated graph. `docker compose down` stops the services and keeps the index on disk.
+`pcg --no-watch --no-run` updates the index using existing test snapshots. Reloading the
+page shows the updated graph. [Watch mode](#watch-mode) can rebuild the index in
+the background. `docker compose down` stops the services and keeps the index on disk.
 
 ### Confirm calls with tests
 
@@ -119,7 +120,7 @@ docker compose up -d --build web
 
 The **Поиск** panel in the [explorer](http://127.0.0.1:8094/) selects the target
 method and closes after selection. **Поиск** and **Детали графа** open one panel
-at a time. If a recently added method is missing, `pcg --no-run` updates the
+at a time. If a recently added method is missing, `pcg --no-watch --no-run` updates the
 index. Reloading the page displays the updated graph.
 
 Thick, bright lines show routes from entry points, including alternatives within the depth limit.
@@ -128,8 +129,16 @@ confirmed by tests, purple indicates calls seen only in tests, and orange marks
 queue transitions. The application selector is available when the index contains
 multiple contexts. The browser address restores the target, application,
 depth, and vendor filter.
+**Общий граф** searches for entry points in each application that contains the
+target. Entries with the same method, kind, and label appear once, with their
+applications and the shortest distance to the target.
 When PhpStorm opens a method available in exactly one application, the explorer
 uses that application's entry points.
+
+In the **Слева направо** layout, small groups of direct calls occupy separate rows.
+Neighbour labels take priority over labels on more distant nodes. When space is
+limited, some labels are hidden. The **Детали графа** panel lists the selected
+method's callers and callees under the current filters.
 
 Projects with neither registered applications nor entry points can show possible
 entries in purple. These methods have outgoing calls and no incoming calls in
@@ -144,16 +153,23 @@ and the current working tree, including new unignored PHP files. Changes outside
 declarations, such as a service configuration edit, do not mark a method.
 Deleted declarations are counted separately.
 
-The menu lists changed methods by class. Each method shows its graph's node count,
-including queue nodes, for the current application, depth and vendor setting.
-The graph follows direct and indirect callers up to the depth limit, including
-branches with no registered entry point. For an interface or abstract method, the graph also includes
+The graph shows all changes in the selected group and follows their direct and
+indirect callers up to the depth limit. Call chains and implementation
+relationships connect changes into groups, including chains with no registered
+entry point. For an interface or abstract method, the graph also includes
 implementations and their callers within the application and vendor filters.
-Pink lines mark implementation relationships. The method selected in the menu
-is red. Other declarations changed in Git are gold. Shared callers and
-implementation relationships connect changes into groups. The diff view
-requires NetworkX and a SQLite index built with access to Git history.
-The comparison uses local refs and refreshes on index rebuild.
+Pink lines mark implementation relationships. A dashed line joins an isolated
+change to a changed peer in the same class. Call counts and path searches
+ignore those lines.
+
+When changes form multiple groups, a separate menu selects the group. The method
+menu shows each method's own node count with the current filters, including
+queues. Selecting a method in the current group moves the camera to it and
+marks it red. The other changes stay gold. **Только маршрут** keeps the call
+chains to the selected method.
+
+`analysis/graph.py` uses NetworkX to group changes from a SQLite index.
+The comparison uses local Git history and refreshes on index rebuild.
 If the selected method is absent from the diff for the current filters, the
 explorer displays a message and keeps the changed-method menu available when
 there are other matches.
@@ -164,11 +180,22 @@ there are other matches.
 and edges visible with the current filters. Its **Управление** section lists
 mouse and keyboard controls. The legend starts collapsed in narrow windows.
 
+**Найти на графе** highlights matching nodes in lime green and shows the count
+for the current view. It matches case-insensitive substrings in fully qualified
+method names, routes and queue names. A folded group with matching methods counts
+as one node. Changing filters updates the count. Clearing the field removes the
+search highlights and keeps the selected path.
+
 The branch diff opens in free layout. The single-method graph opens in left-to-right
 layout, with callers to the left of the target and outgoing calls to its right.
 In **Детали графа**, the slider and the **−** and **+** buttons adjust branch
 spacing in either layout and keep the current camera position. Arrow keys pan the graph. Shift triples the step. Clicking the
 background after typing in a field returns keyboard focus to the graph.
+
+A single click opens the node details and highlights the shortest path in cyan.
+Arrows point from a caller to the original target or from the target to a callee.
+The graph shows all equally short paths. The search uses the filtered graph
+before grouping. Clicking the original target or **К началу** clears the highlight.
 
 In **Детали графа**, **Группировка** folds visible methods into class or
 namespace nodes. The target, entry points, changed methods and queues
@@ -179,9 +206,9 @@ evidence. The graph hides calls within folded groups.
 **Только маршрут** keeps highlighted chains that reach the target with the
 current filters. **Все точки входа** opens the entry-point dialog. After
 selection, the button shows the method name and the graph shows all highlighted
-paths from that method to the target. In branch diff, the default shows all
-highlighted callers of the selected method, including callers without a
-registered entry point.
+paths from that entry to the target. In the general graph, the dialog lists the
+applications for each entry. Route isolation and shortest-path highlighting
+follow calls within each application.
 
 ## CLI reference
 
@@ -262,8 +289,13 @@ directory or `--project`. Class availability requires generated Composer maps
 and the XML inside the corresponding application's directory. The index should
 reside outside the web root.
 
-The index reads command entries, explicit event listener methods, RabbitMQ
-consumers, and Messenger handlers from the compiled container. HTTP entry points
+The index reads commands, event listeners and subscribers, RabbitMQ consumers,
+and Messenger handlers from the compiled container. It reads `kernel.event_listener`
+tags with an explicit method and `addListener` calls on the `event_dispatcher`
+service and instances of `Symfony\Component\EventDispatcher\EventDispatcher`.
+For `addListener`, the XML must specify the event name and a callback pair
+containing a service reference (`service` or `service_closure`) and a method name.
+Repeated registrations of the same method for the same event count once. HTTP entry points
 come from the sibling `url_generating_routes.php` cache. Messenger dispatches
 are linked when the injected bus, the message created at the call site, the
 async transport and the handler can all be resolved. Dynamic messages and
@@ -502,7 +534,9 @@ delivery between a producer and a worker process.
 
 ### Incremental cache
 
-The analysis cache uses `index-*/index.sqlite` under the cache directory.
+The analysis cache uses `index-*/index.sqlite` under the cache directory. Each
+project path and combination of `--include-tests` and `--include-vendor` has
+one cache across branches and Symfony service maps.
 It stores declarations, PHPStan call records, and constructor and call-site
 facts. Its SQLite indexes find files affected by changed declarations and
 follow their PHPStan dependencies back to callers. Declarations are still
@@ -511,11 +545,11 @@ raw PHPStan call records from the cache only when it needs to resolve their
 targets again. For deeper traversal, it reads the records to find dependencies
 whose method bodies need analysis.
 
-The first run imports compatible entries from an existing version 7 JSON
-cache. It leaves the JSON files in place. If an imported snapshot lacks
-dependency information, the next source change can trigger a full PHPStan
-pass. If another process has the analysis cache locked, the build runs
-without that cache.
+The first run can import an older SQLite or version 7 JSON cache for the
+current service map. It keeps the old cache and scans cached sources for
+literal service references. If the imported snapshot lacks dependency
+information, the next source change can trigger a full PHPStan pass.
+If another process has the analysis cache locked, the build runs without it.
 
 The metadata cache stores parsed Composer autoload maps and normalized
 Symfony container data. Installing different dependencies or updating the
@@ -536,16 +570,20 @@ PHPStan's cached call records also depend on other source files. The cache
 stores those dependencies and references to names in PHP and PHPDoc, including
 references PHPStan could not yet resolve. Adding, renaming or removing a
 declaration rechecks files that reference the symbol or its owning class,
-then follows their dependencies to callers. Changes to the analysis
-environment still require a full PHPStan pass. After upgrading, a source
-change can trigger one full pass if the old cache lacks this information.
+then follows their dependencies to callers. Adding, changing or removing a
+service binding rechecks the files with a matching literal
+`$container->get('id')->method()` call and their dependents, including calls
+that previously had no binding. PHP and PHPStan versions, PHPStan
+configuration and root Composer inputs can trigger a full PHPStan pass.
 
 With vendor depth zero or one, the indexer also caches resolved call targets
 by source file and Composer installation. It reuses them while the PHPStan
 records, dispatch declarations and reached vendor methods still match.
-Changes to inheritance or method signatures can require resolving calls again
-even when PHPStan reuses its records. `--progress` reports reuse counts and
-the number of files read from the raw PHPStan cache.
+Changes to a nested Composer manifest, lock file or generated map refresh
+resolution in its installation. Inheritance and method signatures can
+also require resolving calls again with cached PHPStan records.
+`--progress` reports invalidation reasons, affected installations, reuse
+counts and the number of files read from the raw PHPStan cache.
 
 `workers: 4` in YAML or `--workers=4` runs large PHPStan batches with up to four
 processes in the CLI container. Small batches run sequentially. More processes
@@ -553,9 +591,30 @@ increase peak memory use. The PHP memory limit applies to each process.
 
 ### Watch mode
 
+Docker Compose starts `watch` alongside `web`. To enable background indexing,
+set `watch.enabled: true` in `call-graph.local.yaml` and set
+`PHP_CALL_GRAPH_PROJECT_DIR` to the absolute host path in the ignored `.env` file.
+The default mount is `/project`. If you set `PHP_CALL_GRAPH_PROJECT_TARGET` in
+`.env`, the YAML `project` path must point inside that mount.
+
+The service writes `graph.sqlite` to `PHP_CALL_GRAPH_DB_DIR` (default
+`./var/graph`) and uses `PHP_CALL_GRAPH_CACHE_HOST_DIR` (default `./var/cache`)
+for its cache. Both directories must be writable by the service user, whose
+ID and group are set by `PHP_CALL_GRAPH_UID` and `PHP_CALL_GRAPH_GID` (both
+default to 1000).
+
+With `watch: false` or `watch.enabled: false`, the service exits and the web
+explorer continues to read the last published graph. The worker checks for
+YAML changes during a build and before publishing. To start the service
+again after enabling it, run `docker compose up -d watch`.
+
 Watch mode requires `format: sqlite`. It starts with `pcg --watch`, or with
-`pcg` when the YAML file sets `watch: true`. Ctrl-C stops the watcher. After a
-rebuild, reloading the browser page displays the updated graph.
+`pcg` when the YAML file sets `watch: true`. Ctrl-C stops the CLI watcher.
+
+The explorer shows when the index writer holds the SQLite lock. On the first
+build, it waits for the index before opening the requested graph. During a
+rebuild, the previous graph stays available. A refresh button appears when
+the writer publishes a new SQLite file. The same indicator appears in PhpStorm.
 
 Bash starts a PHP process for the first build and after it detects a change.
 In a Git repository it checks HEAD and the diff base ref every five seconds by

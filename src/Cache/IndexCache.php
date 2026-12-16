@@ -50,7 +50,7 @@ final class IndexCache
     }
 
     /** @param ?list<string> $files Null for the vendor declaration cache. */
-    public function start(?array $files = null): void
+    public function start(?array $files = null, ?self $legacy = null, array $legacyServices = []): void
     {
         if (!$this->enabled) {
             return;
@@ -79,6 +79,19 @@ final class IndexCache
             $version = $db->query('PRAGMA user_version')->fetchColumn();
 
             if ($version === 0) {
+                $legacyLock = $legacy === null ? false : @fopen($legacy->dir . '/.lock', 'c');
+                $source = null;
+                $attached = false;
+
+                if ($legacyLock !== false && flock($legacyLock, LOCK_SH | LOCK_NB)) {
+                    $source = $legacy->dir;
+
+                    if (is_file($source . '/index.sqlite')) {
+                        $db->exec('ATTACH DATABASE ' . $db->quote($source . '/index.sqlite') . ' AS legacy');
+                        $attached = true;
+                    }
+                }
+
                 $db->beginTransaction();
                 $db->exec(<<<'SQL'
                     CREATE TABLE files (
@@ -110,14 +123,29 @@ final class IndexCache
                     CREATE TABLE snapshot (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
                     PRAGMA user_version = 2;
                     SQL);
-                $this->importLegacy($files);
+                if ($attached && $db->query('PRAGMA legacy.user_version')->fetchColumn() === 2) {
+                    foreach (['files', 'raw_calls', 'dependencies', 'refs', 'resolved', 'snapshot'] as $table) {
+                        $db->exec("INSERT INTO main.$table SELECT * FROM legacy.$table");
+                    }
+                    $this->putLegacyServices($legacyServices);
+                } else {
+                    $this->importLegacy($files, $source ?? $this->dir, $legacyServices);
+                }
                 $db->commit();
+
+                if ($attached) {
+                    $db->exec('DETACH DATABASE legacy');
+                }
             } elseif ($version !== 2) {
                 throw new PDOException('Unsupported index cache schema');
             }
         } catch (PDOException|\JsonException) {
             $this->finish();
             $this->enabled = false;
+        } finally {
+            if (isset($legacyLock) && is_resource($legacyLock)) {
+                fclose($legacyLock);
+            }
         }
     }
 
@@ -364,24 +392,47 @@ final class IndexCache
         return $this->enabled && $this->database()->query('SELECT 1 FROM snapshot WHERE id = 2')->fetchColumn() !== false;
     }
 
-    public function putState(string $environment, array $files): void
+    public function putState(array $state): void
     {
-        $raw = json_encode(['environment' => $environment, 'files' => $files], JSON_THROW_ON_ERROR);
+        $raw = json_encode($state, JSON_THROW_ON_ERROR);
         $this->query('INSERT OR REPLACE INTO snapshot VALUES(1, ?)', [$raw]);
-        $this->database()->exec('DELETE FROM snapshot WHERE id = 2');
+        $this->database()->exec('DELETE FROM snapshot WHERE id IN (2, 3)');
+    }
+
+    public function legacyServices(): ?array
+    {
+        $raw = $this->database()->query('SELECT payload FROM snapshot WHERE id = 3')->fetchColumn();
+
+        return $raw === false ? null : json_decode($raw, true, flags: JSON_THROW_ON_ERROR);
+    }
+
+    private function putLegacyServices(array $services): void
+    {
+        $this->query('INSERT OR REPLACE INTO snapshot VALUES(3, ?)', [json_encode($services, JSON_THROW_ON_ERROR)]);
+    }
+
+    /** @param list<string> $references */
+    public function addReferences(string $file, array $references): void
+    {
+        foreach ($references as $reference) {
+            $this->query('INSERT OR IGNORE INTO refs SELECT ?, id FROM files WHERE path = ?', [$reference, $file]);
+        }
     }
 
     /** @return array<string, true> */
-    public function symbolUsers(array $symbols): array
+    public function symbolUsers(array $symbols, bool $includeUnknown = true): array
     {
         if ($symbols === []) {
             return [];
         }
 
-        return array_fill_keys($this->query(
-            'SELECT files.path FROM json_each(?) j JOIN refs ON symbol = j.value JOIN files ON files.id = refs.file UNION SELECT path FROM files WHERE unknown_refs = 1',
-            [json_encode($symbols, JSON_THROW_ON_ERROR)],
-        )->fetchAll(PDO::FETCH_COLUMN), true);
+        $sql = 'SELECT files.path FROM json_each(?) j JOIN refs ON symbol = j.value JOIN files ON files.id = refs.file';
+
+        if ($includeUnknown) {
+            $sql .= ' UNION SELECT path FROM files WHERE unknown_refs = 1';
+        }
+
+        return array_fill_keys($this->query($sql, [json_encode($symbols, JSON_THROW_ON_ERROR)])->fetchAll(PDO::FETCH_COLUMN), true);
     }
 
     /** @return array<string, true> */
@@ -422,13 +473,13 @@ final class IndexCache
     }
 
     /** @param ?list<string> $files */
-    private function importLegacy(?array $files): void
+    private function importLegacy(?array $files, string $source, array $services): void
     {
-        $snapshot = $this->legacyState();
+        $snapshot = $this->legacyState($source);
         $previous = $snapshot['files'] ?? null;
         $paths = $files === null ? [] : array_combine(array_map('sha1', $files), $files);
         $entries = [];
-        foreach (glob($this->dir . '/*.json', GLOB_NOSORT) ?: [] as $entry) {
+        foreach (glob($source . '/*.json', GLOB_NOSORT) ?: [] as $entry) {
             $key = basename($entry, '.json');
 
             if (preg_match('/^[a-f0-9]{40}$/D', $key)) {
@@ -442,7 +493,7 @@ final class IndexCache
             }
             $entries = array_intersect_key($paths, $entries);
             foreach ($entries as $key => $_) {
-                $entries[$key] = $this->dir . '/' . $key . '.json';
+                $entries[$key] = $source . '/' . $key . '.json';
             }
         }
         foreach ($entries as $key => $entry) {
@@ -466,7 +517,13 @@ final class IndexCache
         }
 
         if ($previous !== null) {
-            $this->putState($snapshot['environment'], $previous);
+            $services = $snapshot['services'] ?? $services;
+            unset($snapshot['services']);
+            $this->putState($snapshot);
+        }
+
+        if ($entries !== [] || $previous !== null) {
+            $this->putLegacyServices($services);
         }
     }
 
@@ -478,9 +535,9 @@ final class IndexCache
         return is_array($data) ? $data : null;
     }
 
-    private function legacyState(): ?array
+    private function legacyState(string $source): ?array
     {
-        $data = $this->legacyJson($this->dir . '/inputs.json');
+        $data = $this->legacyJson($source . '/inputs.json');
 
         if (!is_string($data['environment'] ?? null) || !is_array($data['files'] ?? null)) {
             return null;

@@ -4,7 +4,10 @@ declare(strict_types=1);
 
 namespace PhpCallGraph\Analysis;
 
+use PhpCallGraph\Symfony\ServiceLookup;
 use PhpParser\Node;
+use PhpParser\Node\Expr\MethodCall;
+use PhpParser\Node\Identifier;
 use PhpParser\Node\Name;
 use PhpParser\Node\Scalar\String_;
 use PhpParser\Node\Stmt;
@@ -45,6 +48,12 @@ final class FileSymbols extends NameResolver
             $this->reference($match[1]);
         }
 
+        $service = self::serviceReference($node);
+
+        if ($service !== null) {
+            $this->references[$service] = true;
+        }
+
         $doc = $node->getDocComment();
         $tags = $doc === null ? false : strpbrk($doc->getText(), '@');
 
@@ -80,6 +89,15 @@ final class FileSymbols extends NameResolver
     public static function referenceKey(string $name): string
     {
         return hash('xxh64', strtolower($name));
+    }
+
+    public static function serviceReference(Node $node): ?string
+    {
+        if (!$node instanceof MethodCall || !$node->name instanceof Identifier || ($id = ServiceLookup::literalId($node->var)) === null) {
+            return null;
+        }
+
+        return ServiceLookup::referenceKey($id);
     }
 
     private function reference(string $name): void

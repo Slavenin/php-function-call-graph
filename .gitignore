@@ -5,4 +5,5 @@ var/
 *.json
 !/composer.json
 call-graph.local.yaml
+.env
 .idea

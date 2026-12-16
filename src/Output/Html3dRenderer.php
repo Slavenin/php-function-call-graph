@@ -8,7 +8,7 @@ use PhpCallGraph\Graph\GraphSlice;
 
 final class Html3dRenderer
 {
-    /** @param array{entries: list<array>, highlighted: list<int>, truncated: bool, diff?: array, changed?: list<string>}|null $overview */
+    /** @param array{entries: list<array>, highlighted: list<int>, truncated: bool, diff?: array, changed?: list<string>, scopes?: list<array>}|null $overview */
     public function render(GraphSlice $slice, string $mode = 'slice', ?array $overview = null, bool $web = false): string
     {
         $json = (new JsonRenderer())->render($slice);
@@ -95,7 +95,10 @@ fieldset input { margin: 0; accent-color: var(--color); }
 .spacing button { padding: 3px 8px; }
 #spacing { flex: 1 1 60px; min-width: 40px; accent-color: #67d2ee; }
 #spacingValue { min-width: 3ch; text-align: right; font-variant-numeric: tabular-nums; }
-#graph, #labels { position: absolute; inset: 0; }
+#graph, #classLinks, #labels { position: absolute; inset: 0; }
+#classLinks { width: 100%; height: 100%; pointer-events: none; }
+#classLinks path { fill: none; stroke: #c3a86e; stroke-width: 1.5; stroke-dasharray: 4 5; }
+#classLinks #changedMatches { stroke: #a7e747; stroke-dasharray: none; }
 #counter { position: absolute; top: 12px; left: 16px; pointer-events: none; color: #b3cde4; font-size: 12px; background: #08121fcc; padding: 7px; border-radius: 7px; }
 #labels { pointer-events: none; }
 #labels span { position: absolute; color: #ecf5ff; white-space: nowrap; transform: translateX(-50%); font-size: 12px; padding: 3px 6px; border-radius: 5px; background: #0d1d30ed; }
@@ -106,8 +109,15 @@ fieldset input { margin: 0; accent-color: var(--color); }
 #labels .entry { color: #c3d7ff; }
 #labels .candidate { color: #e6cfff; }
 #labels .goal { color: #ffdf8a; }
-#labels .diff-focus { color: #ff8585; box-shadow: inset 0 -2px currentColor; }
 #labels .main { font-size: 14px; font-weight: 650; }
+#labels .picked { color: #87edff; box-shadow: inset 0 -2px #38d9ff; }
+#labels .found { color: #d3ff91; background: #1c3219f5; outline: 1px solid #a7e747; }
+#labels .diff-goal { color: #ffdf8a; }
+#labels .diff-focus { color: #ff8585; box-shadow: inset 0 -2px currentColor; }
+#graphFind { display: flex; align-items: baseline; gap: 6px; }
+#graphFind input { cursor: text; color-scheme: dark; }
+#graphFind output { white-space: nowrap; color: #c4fa6b; font-size: 12px; }
+#graphFind output.miss { color: #ffad99; }
 #tooltip {
   position: absolute; z-index: 3; pointer-events: none; box-sizing: border-box;
   width: max-content; max-width: min(460px, calc(100% - 20px)); max-height: calc(100% - 20px);
@@ -129,6 +139,10 @@ hr { border: 0; border-top: 1px solid #30445a; margin: 13px 0; }
   <h1>Граф вызовов <b>3D</b></h1>
   <p id="err" role="status" hidden></p>
   <div id="controls">
+    <div id="graphFind">
+      <input id="findNode" type="search" placeholder="Найти на графе" aria-label="Найти узлы на текущем графе" autocomplete="off" spellcheck="false">
+      <output id="findCount" for="findNode" aria-live="polite"></output>
+    </div>
     <input id="q" type="search" placeholder="Найти класс, метод или очередь" aria-label="Найти класс, метод или очередь" autocomplete="off">
     <div id="matches" aria-live="polite"></div>
     <div class="toolbar">
@@ -185,6 +199,7 @@ hr { border: 0; border-top: 1px solid #30445a; margin: 13px 0; }
 </aside>
 <main id="stage" tabindex="0" aria-label="Граф вызовов. Стрелки сдвигают граф">
   <div id="graph" aria-label="Трёхмерный граф вызовов"></div>
+  <svg id="classLinks" aria-hidden="true"><path id="classLinkSegments"></path><path id="changedMatches"></path></svg>
   <div id="labels" aria-hidden="true"></div>
   <div id="tooltip" role="tooltip" hidden></div>
   <div id="counter"></div>
@@ -198,6 +213,7 @@ hr { border: 0; border-top: 1px solid #30445a; margin: 13px 0; }
         <h2>Связи</h2><ul id="linkKey"></ul>
         <p id="noLinks">В этом виде связей нет.</p>
         <p id="routeKey" hidden></p>
+        <p id="classLinkKey" hidden>Пунктир связывает изменённые методы одного класса без цепочки вызовов.</p>
         <p id="contextKey" hidden>Приглушённые линии — связи вне выделенного пути.</p>
         <h2>Управление</h2>
         <p>Стрелки — сдвиг, с Shift — быстрее.</p>
@@ -227,17 +243,20 @@ const isOverview = mode === "overview";
 if (isOverview) window.graphOverview = overview;
 const highlightedEdges = new Set(overview?.highlighted);
 const goalIds = new Set(overview?.changed ?? [data.target]);
-const diffFocus = overview?.diff ? data.target : null;
+let diffFocus = overview?.diff ? data.target : null;
+const classLinks = overview?.diff?.classLinks ?? [];
 const entryIds = new Set((overview?.entries ?? []).map(entry => entry.name));
 const candidateIds = new Set((overview?.entries ?? []).filter(entry => entry.kind === "candidate").map(entry => entry.name));
 const $ = id => document.getElementById(id);
 const counter = $("counter");
 const stage = $("stage");
 const colors = {
+  found: "#b4f64f",
+  picked: "#38d9ff",
   focus: "#ff8585",
   incoming: "#75c5fa", outgoing: "#5ce1c4", both: "#bd9aff", selected: "#ffdf8a", neutral: "#607c9f",
   static: "#98b0cc", confirmed: "#56dbad", runtime: "#c6a9ff", async: "#fb923c", implements: "#f090bc",
-  context: "#636e7b", highlight: "#45e2c6", entry: "#94b8ff", candidate: "#ce9bff", group: "#66b6c8",
+  context: "#636e7b", highlight: "#45e2c6", caller: "#607c9f", entry: "#94b8ff", candidate: "#ce9bff", group: "#66b6c8",
 };
 const evidenceNames = { static: "Статическая связь", confirmed: "Подтверждена тестами", runtime: "Только в тестах", async: "Асинхронный переход" };
 const short = id => id.split("\\").at(-1);
@@ -254,6 +273,21 @@ function showDetails(open) {
 
 $("panelToggle").onclick = () => showDetails(!$("app").classList.contains("showDetails"));
 
+function matchingNodes(display, query) {
+  const found = new Set();
+  const term = query.toLowerCase();
+  if (!term) return found;
+  const matches = text => text?.toLowerCase().includes(term);
+  const matchesMethod = id => matches("\\" + id);
+  for (const node of display) {
+    const match = node.kind === "route" ? matches(node.route) || matches(node.queue)
+      : node.kind === "group" ? matches(node.groupName) || node.members.some(matchesMethod)
+      : matchesMethod(node.id);
+    if (match) found.add(node.id);
+  }
+  return found;
+}
+
 function createModel(slice, showVendor = true) {
   const nodes = new Map();
   for (const node of slice.nodes) {
@@ -266,7 +300,7 @@ function createModel(slice, showVendor = true) {
     if (!nodes.has(edge.from) || !nodes.has(edge.to)) continue;
     const highlighted = highlightedEdges.has(index);
     if (edge.kind !== "async") {
-      edges.push({ ...edge, type: edge.kind === "implements" ? "implements" : edge.evidence, highlighted });
+      edges.push({ ...edge, index, type: edge.kind === "implements" ? "implements" : edge.evidence, highlighted });
       continue;
     }
     const route = edge.route ?? edge.label;
@@ -286,7 +320,7 @@ function createModel(slice, showVendor = true) {
       nodes.set(node.id, node);
     }
     const node = routes.get(key);
-    const publication = { ...edge, type: "async", routeId: node.id, route, queue, highlighted };
+    const publication = { ...edge, index, type: "async", routeId: node.id, route, queue, highlighted };
     edges.push(publication);
     node.publications.push(publication);
   }
@@ -312,11 +346,28 @@ function reachable(edges, roots, reverse = false) {
   return seen;
 }
 
-function isolateRoutes(model, target, statuses, starts) {
+function isolateRoutes(model, target, statuses, starts, scopes = null) {
   const highlighted = model.edges.filter(edge => edge.highlighted && edge.from !== target && statuses.has(edge.type));
-  const canReachTarget = reachable(highlighted, [target], true);
-  const fromStart = starts.length ? reachable(highlighted, starts) : canReachTarget;
-  const edges = highlighted.filter(edge => fromStart.has(edge.from) && canReachTarget.has(edge.to));
+  const kept = new Set();
+  function collect(edges, roots) {
+    const canReachTarget = reachable(edges, [target], true);
+    const fromStart = roots.length ? reachable(edges, roots) : canReachTarget;
+    for (const edge of edges) {
+      if (fromStart.has(edge.from) && canReachTarget.has(edge.to)) kept.add(edge);
+    }
+  }
+  if (scopes) {
+    for (const scope of scopes) {
+      const roots = starts.filter(entry => entry.apps?.includes(scope.app)).map(entry => entry.name);
+      if (roots.length) {
+        const offsets = new Set(scope.highlighted);
+        collect(highlighted.filter(edge => offsets.has(edge.index)), roots);
+      }
+    }
+  } else {
+    collect(highlighted, starts.map(entry => entry.name ?? entry));
+  }
+  const edges = highlighted.filter(edge => kept.has(edge));
   const nodes = new Map([[target, model.nodes.get(target)]]);
   const publications = new Map();
   for (const edge of edges) {
@@ -371,7 +422,78 @@ function groupedModel(model, view, grouping, expanded, keep) {
       nodes.set(site.routeId, { ...route, handlerId: to });
     }
   }
-  return { nodes, edges, grouped: true };
+  return { nodes, edges, grouped: true, representative };
+}
+
+function linkKey(source, target, type, highlighted = null) {
+  return JSON.stringify([source, target, type, highlighted]);
+}
+
+// Walk the filtered graph before folding. Two unrelated methods in one
+// class must not create a shortcut between a caller and a callee.
+function pickedPath(links, origin, selected, representative, scopes = null) {
+  const empty = { keys: new Set(), nodes: new Set() };
+  if (origin === selected) return empty;
+  const visible = id => representative?.get(id) ?? id;
+  const graphs = (scopes ?? [null]).map(scope => {
+    const allowed = scope && new Set(scope.edges);
+    const adjacent = new Map();
+    for (const link of links) {
+      const sites = allowed ? link.sites.filter(site => allowed.has(site.index)) : link.sites;
+      if (allowed && !sites.length) continue;
+      if (!adjacent.has(link.source)) adjacent.set(link.source, []);
+      adjacent.get(link.source).push({ ...link, sites });
+    }
+    return adjacent;
+  });
+  function walk(adjacent, start, end) {
+    const distance = new Map([[start, 0]]);
+    const parents = new Map();
+    const queue = [start];
+    for (const id of queue) {
+      if (id === end) break;
+      const step = distance.get(id) + 1;
+      for (const link of adjacent.get(id) ?? []) {
+        if (!distance.has(link.target)) {
+          distance.set(link.target, step);
+          parents.set(link.target, []);
+          queue.push(link.target);
+        }
+        if (distance.get(link.target) === step) parents.get(link.target).push(link);
+      }
+    }
+    if (!distance.has(end)) return null;
+    const keys = new Set(), nodes = new Set();
+    const pending = new Set([end]);
+    for (const id of pending) {
+      nodes.add(visible(id));
+      for (const link of parents.get(id) ?? []) {
+        pending.add(link.source);
+        if (!representative) keys.add(link.key);
+        else for (const site of link.sites) {
+          keys.add(linkKey(visible(link.source), visible(link.target), link.type, site.highlighted));
+        }
+      }
+    }
+    return { keys, nodes, distance: distance.get(end) };
+  }
+  function shortest(start, end) {
+    let best = Infinity;
+    const keys = new Set(), nodes = new Set();
+    for (const adjacent of graphs) {
+      const path = walk(adjacent, start, end);
+      if (!path || path.distance > best) continue;
+      if (path.distance < best) {
+        best = path.distance;
+        keys.clear();
+        nodes.clear();
+      }
+      for (const key of path.keys) keys.add(key);
+      for (const node of path.nodes) nodes.add(node);
+    }
+    return best === Infinity ? null : { keys, nodes };
+  }
+  return shortest(origin, selected) ?? shortest(selected, origin) ?? empty;
 }
 
 function neighborhood(model, selected, full, statuses, goals = []) {
@@ -388,10 +510,10 @@ function neighborhood(model, selected, full, statuses, goals = []) {
   }
   function link(source, target, type, edge) {
     // Keep contextual links distinct from route links after folding their endpoints.
-    const key = JSON.stringify([source, target, type, model.grouped ? edge.highlighted : null]);
+    const key = linkKey(source, target, type, model.grouped ? edge.highlighted : null);
     if (!groupedLinks.has(key)) {
       const pair = JSON.stringify([source, target].sort());
-      const item = { source, target, type, sites: [], near: source === selected || target === selected, curvature: 0, highlighted: false };
+      const item = { key, source, target, type, sites: [], near: source === selected || target === selected, curvature: 0, highlighted: false };
       groupedLinks.set(key, item);
       if (!pairs.has(pair)) pairs.set(pair, []);
       pairs.get(pair).push(item);
@@ -438,7 +560,7 @@ function point(node, x, y, z) {
   return { ...node, x, y, z, fx: x, fy: y, fz: z };
 }
 
-function routePositions(model, view, goals = [data.target], spacing = 120) {
+function routePositions(model, view, goals = [data.target], spacing = 120, distinctRows = false) {
   const incoming = new Map();
   for (const link of view.links) {
     if (!link.highlighted) continue;
@@ -462,18 +584,41 @@ function routePositions(model, view, goals = [data.target], spacing = 120) {
   const maxDistance = layers.length - 1;
   const step = Math.min(185, 1650 / Math.max(1, maxDistance));
   layers.forEach((layer, distance) => {
-    const spread = Math.min(140, 760 / Math.max(1, layer.length - 1));
+    const spread = Math.max(distinctRows ? 16 : 0, Math.min(140, 760 / Math.max(1, layer.length - 1)));
     layer.forEach((id, index) => {
       const x = (maxDistance / 2 - distance) * step;
       const node = model.nodes.get(id);
-      const y = (index - (layer.length - 1) / 2) * spread + (node.kind === "route" ? 60 : 0);
+      const y = (index - (layer.length - 1) / 2) * spread + (!distinctRows && node.kind === "route" ? 60 : 0);
       positions.set(id, point(node, x * spacing / 120, y * spacing / 120, 0));
     });
   });
   return positions;
 }
 
-// Keep the route fixed. Only constrain the longitudinal axis of the surrounding calls.
+function diffPositions(model, view, spacing) {
+  const calls = view.links.filter(link => link.highlighted && link.source !== link.target)
+    .map(link => ({ from: link.source, to: link.target }));
+  const callers = new Set(calls.map(call => call.from));
+  const goals = [...view.ids].filter(id => !callers.has(id)).sort();
+  const covered = reachable(calls, goals, true);
+  // A cycle can end a branch without giving it a sink.
+  for (const id of [...goalIds, ...[...view.ids].sort()]) {
+    if (!view.ids.has(id) || covered.has(id)) continue;
+    goals.push(id);
+    for (const caller of reachable(calls, [id], true)) covered.add(caller);
+  }
+  return routePositions(model, view, goals, spacing, true);
+}
+
+function visibleClassLinks(pairs, ids) {
+  return pairs.filter(([source, target]) => ids.has(source) && ids.has(target))
+    .map(([source, target]) => ({ source, target, structural: true }));
+}
+
+const maxRows = 8;
+
+// Spread small groups of direct neighbours in the screen plane. Deeper calls
+// keep their freedom along the other two axes.
 function flowPositions(model, view, positions, spacing) {
   const next = new Map(), previous = new Map();
   for (const {source, target} of view.links) {
@@ -484,6 +629,14 @@ function flowPositions(model, view, positions, spacing) {
   }
   const origin = positions.get(data.target).x;
   function expand(adjacency, direction) {
+    const direct = new Set(adjacency.get(data.target));
+    direct.delete(data.target);
+    if (direct.size > 1 && direct.size <= maxRows && ![...direct].some(id => positions.has(id))) {
+      let row = -(direct.size - 1) / 2;
+      for (const id of direct) {
+        positions.set(id, point(model.nodes.get(id), origin + direction * spacing, row++ * spacing / 2, 0));
+      }
+    }
     const queue = [data.target];
     const depth = new Map([[data.target, 0]]);
     for (const id of queue) {
@@ -506,7 +659,8 @@ function placeNodes(model, view, selected, full) {
   if (isOverview && full) {
     if (!$("flowLayout").checked) return [...view.ids].map(id => ({ ...model.nodes.get(id) }));
     const spacing = $("spacing").valueAsNumber;
-    const goals = overview?.diff ? [data.target] : [...new Set([data.target, ...goalIds])].filter(id => view.ids.has(id));
+    if (overview?.diff) return [...diffPositions(model, view, spacing).values()];
+    const goals = [...new Set([data.target, ...goalIds])].filter(id => view.ids.has(id));
     const positions = routePositions(model, view, goals, spacing);
     flowPositions(model, view, positions, spacing);
     return [...view.ids].map(id => positions.get(id) ?? { ...model.nodes.get(id) });
@@ -703,6 +857,14 @@ function renderGraph(sourceModel) {
   let full = mode !== "slice";
   let history = [];
   let model = sourceModel;
+  let routeEntry = null;
+  const entries = overview?.entries ?? [];
+  const entryDetails = new Map();
+  for (const entry of entries) {
+    if (!entry.apps?.length) continue;
+    if (!entryDetails.has(entry.name)) entryDetails.set(entry.name, []);
+    entryDetails.get(entry.name).push([entry.label, entry.apps.join(", ")].filter(Boolean).join(" · "));
+  }
   const expandedGroups = new Set();
   const measure = document.createElement("canvas").getContext("2d");
   const tip = $("tooltip");
@@ -710,6 +872,16 @@ function renderGraph(sourceModel) {
   let display = [];
   let displayById;
   let view;
+  const findNode = $("findNode");
+  const findCount = $("findCount");
+  let found = new Set();
+  let picked = { keys: new Set(), nodes: new Set() };
+  const onPath = link => picked.keys.has(link.key);
+  const classPath = $("classLinkSegments");
+  const changedMatches = $("changedMatches");
+  const compactDiff = diffFocus && sourceModel.nodes.size <= 60;
+  let visiblePairs = [];
+  let cameraFocus = null;
   let labelsDirty = true;
   let fitDistance = 0;
   let fitOnStop = true;
@@ -719,14 +891,15 @@ function renderGraph(sourceModel) {
     .showNavInfo(false)
     .enableNodeDrag(false)
     .nodeResolution(12)
-    .nodeVal(nodeValue)
+    .nodeVal(renderedNodeValue)
     .nodeColor(node => nodeColor(node.id))
     .nodeOpacity(1)
     .nodeLabel(() => "")
-    .linkColor(link => colors[link.type] + (isOverview && !link.highlighted ? "73" : ""))
+    .linkVisibility(link => !link.structural)
+    .linkColor(linkColor)
     .linkOpacity(isOverview ? 0.96 : 0.62)
-    .linkWidth(link => link.type === "implements" ? 1.5 : isOverview ? (link.highlighted ? 3 : 0) : (isPath || link.near || link.type === "async" ? 0.85 : 0))
-    .linkDirectionalArrowLength(link => link.type === "implements" ? 0 : isOverview ? (link.highlighted ? 13 : 0) : (isPath || link.near || link.type === "async" ? 5 : 0))
+    .linkWidth(linkWidth)
+    .linkDirectionalArrowLength(arrowLength)
     .linkDirectionalArrowRelPos(0.73)
     .linkCurvature("curvature")
     .linkLabel(() => "")
@@ -749,6 +922,7 @@ function renderGraph(sourceModel) {
   const wakeRender = renderOnDemand(() => {
     // Resuming draws one frame synchronously. Cancel the library's next frame.
     graph.resumeAnimation().pauseAnimation();
+    if (cameraFocus) centerDiffCamera();
     if (labelsDirty) drawLabels();
   }, scheduleScene);
 
@@ -808,6 +982,7 @@ function renderGraph(sourceModel) {
         tip.append(heading);
       }
       appendName(item.id);
+      for (const detail of entryDetails.get(item.id) ?? []) tip.append("\n" + detail);
     }
     positionTip();
   }
@@ -819,7 +994,50 @@ function renderGraph(sourceModel) {
     positionTip();
   });
 
+  function linkWidth(link) {
+    if (onPath(link)) return 4;
+    if (link.structural) return 0;
+    if (diffFocus) return link.type === "implements" ? 1 : entersDiffFocus(link) ? 1.15 : 0;
+    if (link.type === "implements") return 1.5;
+    if (isOverview) return link.highlighted ? 3 : 0;
+    return isPath || link.near || link.type === "async" ? 0.85 : 0;
+  }
+
+  function arrowLength(link) {
+    if (link.structural || link.type === "implements") return 0;
+    if (onPath(link)) return 14;
+    if (diffFocus) return entersDiffFocus(link) ? 8 : 3.5;
+    if (isOverview) return link.highlighted ? 13 : 0;
+    return isPath || link.near || link.type === "async" ? 5 : 0;
+  }
+
+  function linkColor(link) {
+    if (onPath(link)) return colors.picked;
+    if (link.structural) return colors.context;
+    if (diffFocus && !entersDiffFocus(link)) {
+      return { static: "#405569", confirmed: "#367260", runtime: "#655681", async: "#88603e", implements: "#956781" }[link.type];
+    }
+    return colors[link.type] + (isOverview && !link.highlighted ? "73" : "");
+  }
+
+  function entersDiffFocus(link) {
+    return (link.target.id ?? link.target) === diffFocus;
+  }
+
+  function renderedNodeValue(node) {
+    const value = nodeValue(node);
+    return found.has(node.id) ? Math.max(16, value) : value;
+  }
+
   function nodeValue(node) {
+    if (diffFocus) {
+      if (node.id === diffFocus) return compactDiff ? 46 : 110;
+      if (goalIds.has(node.id)) return compactDiff ? 26 : 65;
+      if (found.has(node.id) || picked.nodes.has(node.id)) return node.id === selected ? 30 : 18;
+      if (node.kind === "route" || entryIds.has(node.id)) return 9;
+      return node.kind === "group" ? 6 : 3;
+    }
+    if (picked.nodes.has(node.id) && node.id !== data.target) return node.id === selected ? 30 : 18;
     if (node.kind === "group") return 15;
     if (isOverview) {
       if (goalIds.has(node.id)) return 36;
@@ -832,21 +1050,25 @@ function renderGraph(sourceModel) {
 
   function nodeRole(id) {
     const node = model.nodes.get(id);
+    if (id === diffFocus) return "focus";
+    if (diffFocus && goalIds.has(id)) return "selected";
+    if (picked.nodes.has(id) && id !== data.target) return "picked";
     if (node.kind === "group") return "group";
     if (isOverview) {
-      if (id === diffFocus) return "focus";
       if (goalIds.has(id)) return "selected";
       if (candidateIds.has(id)) return "candidate";
       if (entryIds.has(id)) return "entry";
       if (node.kind === "route") return "async";
-      return view.highlightedNodes.has(id) ? "highlight" : "context";
+      return view.highlightedNodes.has(id) ? (diffFocus ? "caller" : "highlight") : "context";
     }
     if (node.kind === "route") return "async";
     return id === selected ? "selected" : ["neutral", "incoming", "outgoing", "both"][view.directions.get(id) || 0];
   }
 
-  function nodeColor(id) {
-    const color = colors[nodeRole(id)];
+  function nodeColor(id, highlightMatches = true) {
+    const role = nodeRole(id);
+    const showMatch = highlightMatches && found.has(id) && !(diffFocus && goalIds.has(id));
+    const color = showMatch ? colors.found : colors[role];
     return !isOverview && model.nodes.get(id).vendor ? color.replace(/[0-9a-f]{2}/g,
       channel => Math.round(parseInt(channel, 16) * 0.65).toString(16).padStart(2, "0")) : color;
   }
@@ -862,23 +1084,35 @@ function renderGraph(sourceModel) {
     }
   }
 
-  function updateLegend() {
-    const roles = new Set(display.map(node => nodeRole(node.id)));
+  function updateNodeLegend() {
+    const roles = new Set(display.map(node => found.has(node.id) && !(diffFocus && goalIds.has(node.id))
+      ? "found" : nodeRole(node.id)));
+    if (found.size) roles.add("found");
     legendRows($("nodeKey"), {
+      found: "Совпадение в поиске",
+      picked: "Путь к выбранному узлу",
       focus: "Выбранный метод", selected: diffFocus ? "Другой изменённый метод" : isOverview ? "Целевой метод" : "Выбранный метод",
-      entry: "Точка входа", candidate: "Возможная точка входа", highlight: "Метод на пути к цели",
+      entry: "Точка входа", candidate: "Возможная точка входа", highlight: "Метод на пути к цели", caller: "Вызывающий метод",
       incoming: "Вызывает выбранный метод", outgoing: "Вызывается выбранным методом", both: "Вызовы в обе стороны",
       async: "Маршрут очереди", context: "Другой метод", neutral: "Другой метод", group: "Группа методов",
     }, roles);
+    $("groupClickKey").hidden = !display.some(node => node.kind === "group");
+  }
+
+  function updateLegend() {
+    updateNodeLegend();
     $("vendorKey").hidden = isOverview || !display.some(node => node.vendor);
+    const types = new Set(view.links.map(link => onPath(link) ? "picked" : link.type));
     legendRows($("linkKey"), {
+      picked: "Кратчайший путь",
       static: "Статический вызов", confirmed: "Подтверждён тестами", runtime: "Только в тестах",
       async: "Через очередь", implements: "Реализация контракта",
-    }, new Set(view.links.map(link => link.type)));
-    $("noLinks").hidden = view.links.length > 0;
-    $("routeKey").hidden = !isOverview || !view.links.some(link => link.highlighted && link.type !== "implements");
-    $("contextKey").hidden = !isOverview || !view.links.some(link => !link.highlighted);
-    $("groupClickKey").hidden = !roles.has("group");
+    }, types);
+    $("noLinks").hidden = view.links.length > 0 || visiblePairs.length > 0;
+    $("classLinkKey").hidden = visiblePairs.length === 0;
+    $("routeKey").hidden = !isOverview || !view.links.some(link => link.highlighted && link.type !== "implements"
+      && !onPath(link) && (!diffFocus || entersDiffFocus(link)));
+    $("contextKey").hidden = !isOverview || !view.links.some(link => !link.highlighted && !onPath(link));
   }
 
   function go(id) {
@@ -922,34 +1156,82 @@ function renderGraph(sourceModel) {
   function drawLabels() {
     labelsDirty = false;
     const root = $("labels");
+    const labelLimit = 40;
     const boxes = [];
     const elements = document.createDocumentFragment();
     const camera = graph.camera();
     const hasRoutes = isOverview && view.highlightedNodes.size > 0;
-    const showContextLabels = !hasRoutes || !full || camera.position.distanceTo(graph.controls().target) < fitDistance * 0.57;
+    const zoom = camera.position.distanceTo(graph.controls().target) / fitDistance;
+    const showContextLabels = !hasRoutes || !full || zoom < 0.57;
+    const denseDiff = diffFocus && display.length > 60 && zoom > 0.72;
     const queues = isOverview ? [...view.highlightedNodes].filter(id => model.nodes.get(id).kind === "route") : [];
+    const neighbours = new Set();
+    if (isOverview && view.directions.size + view.contracts.size <= 2 * maxRows) {
+      for (const id of view.directions.keys()) neighbours.add(id);
+      for (const id of view.contracts.keys()) neighbours.add(id);
+    }
+    const priority = diffFocus ? [diffFocus, selected, ...found, ...picked.nodes, ...goalIds] : [...found, selected, data.target];
     const candidates = isOverview
-      ? new Set([diffFocus ?? selected, selected, ...goalIds, ...entryIds, ...queues, ...view.highlightedNodes, ...(showContextLabels ? displayById.keys() : [])])
-      : new Set([selected, ...displayById.keys()]);
-    const protectedPoints = [];
-    if (hasRoutes) {
-      for (const id of view.highlightedNodes) {
+      ? new Set([...priority, selected, ...picked.nodes, ...entryIds, ...queues,
+          ...(diffFocus && !showContextLabels ? [] : view.highlightedNodes), ...neighbours,
+          ...(showContextLabels ? displayById.keys() : [])])
+      : new Set([...found, selected, ...picked.nodes, ...displayById.keys()]);
+    const routePoints = [], protectedPoints = [];
+    if (isOverview) {
+      const protectedIds = new Set([selected, ...picked.nodes, ...view.highlightedNodes, ...neighbours]);
+      if (found.size <= labelLimit) for (const id of found) protectedIds.add(id);
+      for (const id of protectedIds) {
         const node = displayById.get(id);
-        if (node) protectedPoints.push({id, ...graph.graph2ScreenCoords(node.x, node.y, node.z)});
+        if (!node) continue;
+        const point = { id, ...graph.graph2ScreenCoords(node.x, node.y, node.z) };
+        protectedPoints.push(point);
+        if (view.highlightedNodes.has(id) || picked.nodes.has(id) || found.has(id)) routePoints.push(point);
       }
     }
     const direction = camera.getWorldDirection(camera.position.clone());
-    for (const id of candidates) {
-      if (boxes.length >= 40) break;
+    const scale = stage.clientHeight * graph.nodeRelSize() / (2 * Math.tan(camera.fov * Math.PI / 360));
+    function project(id) {
       const node = displayById.get(id);
-      if (!node) continue;
-      let {x, y} = graph.graph2ScreenCoords(node.x, node.y, node.z);
+      if (!node) return null;
+      const {x, y} = graph.graph2ScreenCoords(node.x, node.y, node.z);
       const ahead = direction.dot(camera.position.clone().set(node.x, node.y, node.z).sub(camera.position));
-      if (!Number.isFinite(x + y + ahead) || ahead <= 0 || x < 0 || x > stage.clientWidth || y < 0 || y > stage.clientHeight) continue;
+      if (!Number.isFinite(x + y + ahead) || ahead <= 0) return null;
+      return {x, y, radius: Math.cbrt(renderedNodeValue(node)) * scale / ahead};
+    }
+    const segments = [];
+    for (const {source, target} of visiblePairs) {
+      const a = project(source), b = project(target);
+      if (a && b) segments.push(`M${a.x},${a.y}L${b.x},${b.y}`);
+    }
+    classPath.setAttribute("d", segments.join(" "));
+    const changes = [];
+    const rings = [];
+    if (diffFocus) for (const id of goalIds) {
+      const p = project(id);
+      if (!p) continue;
+      changes.push({id, ...p});
+      if (!found.has(id)) continue;
+      const r = p.radius + 3;
+      rings.push(`M${p.x - r},${p.y}a${r},${r} 0 1 0 ${2 * r},0a${r},${r} 0 1 0 ${-2 * r},0`);
+    }
+    changedMatches.setAttribute("d", rings.join(" "));
+
+    let passiveLabels = 0;
+    for (const id of candidates) {
+      if (boxes.length >= labelLimit) break;
+      const node = displayById.get(id);
+      const projected = project(id);
+      if (!projected) continue;
+      let {x, y} = projected;
+      if (x < 0 || x > stage.clientWidth || y < 0 || y > stage.clientHeight) continue;
       let name = node.kind === "route" ? routeLabel(node.route) : node.name;
-      const onRoute = hasRoutes && view.highlightedNodes.has(id);
-      measure.font = id === selected ? "650 14px system-ui" : "12px system-ui";
-      const limit = Math.min(520, stage.clientWidth - 12);
+      const changed = Boolean(diffFocus && goalIds.has(id));
+      const passive = id !== diffFocus && id !== selected && !found.has(id) && !picked.nodes.has(id);
+      if (denseDiff && passive && passiveLabels >= 4) continue;
+      const main = id === selected || id === diffFocus || (!diffFocus && isOverview && goalIds.has(id));
+      const onRoute = found.has(id) || picked.nodes.has(id) || hasRoutes && view.highlightedNodes.has(id);
+      measure.font = main ? "650 14px system-ui" : "12px system-ui";
+      const limit = Math.min(denseDiff && passive ? 215 : 520, stage.clientWidth - 12);
       let width = measure.measureText(name).width + 16;
       if (width > limit) {
         const keep = Math.max(2, Math.floor(name.length * (limit - 32) / width));
@@ -957,19 +1239,26 @@ function renderGraph(sourceModel) {
         width = measure.measureText(name).width + 16;
       }
       x = Math.max(width / 2, Math.min(stage.clientWidth - width / 2, x));
-      const gap = id === selected || node.kind === "route" || onRoute ? 15 : 9;
+      const gap = changed ? Math.max(15, projected.radius + 5) : id === selected || node.kind === "route" || onRoute ? 15 : 9;
       const positions = [y + gap, y - gap - 24];
-      if (onRoute) positions.push(y + gap + 27, y - gap - 51);
+      if (onRoute || neighbours.has(id)) positions.push(y + gap + 27, y - gap - 51);
+      if (found.has(id)) positions.push(y - gap - 78, y + gap + 54);
+      const obstacles = changed || onRoute || id === selected ? routePoints : protectedPoints;
       const top = positions.find(t => t >= 0 && t + 26 <= stage.clientHeight
-        && (id === diffFocus || !protectedPoints.some(p => p.id !== id && Math.abs(p.x - x) < width / 2 + 9 && p.y > t - 9 && p.y < t + 33))
+        && (changed || !obstacles.some(p => p.id !== id && Math.abs(p.x - x) < width / 2 + 9 && p.y > t - 9 && p.y < t + 33))
+        && (id === diffFocus || !changes.some(p => p.id !== id && (p.id === diffFocus || passive)
+          && Math.abs(p.x - x) < width / 2 + p.radius + 3 && p.y + p.radius + 3 > t && p.y - p.radius - 3 < t + 26))
         && !boxes.some(box => Math.abs(box.x - x) < (box.width + width) / 2 && Math.abs(box.top - t) < 27));
       if (top === undefined) continue;
       boxes.push({x, top, width});
+      if (passive) passiveLabels++;
       const label = document.createElement("span");
       label.textContent = name;
+      label.classList.toggle("found", found.has(id));
       label.style.left = x + "px";
       label.style.top = top + "px";
-      label.classList.toggle("main", id === selected || (isOverview && goalIds.has(id)));
+      label.classList.toggle("main", main);
+      label.classList.toggle("picked", !changed && id !== data.target && picked.nodes.has(id));
       label.classList.toggle("route", node.kind === "route");
       label.classList.toggle("vendor", node.vendor === true);
       if (isOverview) {
@@ -978,6 +1267,7 @@ function renderGraph(sourceModel) {
         label.classList.toggle("entry", entryIds.has(id));
         label.classList.toggle("candidate", candidateIds.has(id));
         label.classList.toggle("goal", goalIds.has(id));
+        label.classList.toggle("diff-goal", changed);
         label.classList.toggle("diff-focus", id === diffFocus);
       }
       elements.append(label);
@@ -1001,39 +1291,58 @@ function renderGraph(sourceModel) {
     graph.cameraPosition({ x: center, y: 0, z: distance }, { x: center, y: 0, z: 0 }, 0);
   }
 
+  function updateMatches() {
+    const query = findNode.value.trim();
+    found = matchingNodes(display, query);
+    findCount.textContent = query ? (found.size ? "Найдено " + found.size : "Нет совпадений") : "";
+    findCount.classList.toggle("miss", query !== "" && !found.size);
+  }
+
+  findNode.addEventListener("input", () => {
+    updateMatches();
+    updateNodeLegend();
+    fitOnStop = false;
+    graph.nodeColor(node => nodeColor(node.id)).nodeVal(node => renderedNodeValue(node));
+    scheduleScene();
+  });
+
   function draw(keepLayout = false, keepCamera = false) {
+    cameraFocus = null;
     showTip(null);
     const statuses = new Set([...document.querySelectorAll("#filters input:checked")].map(input => input.value));
     const isolated = isOverview && $("isolateRoute").checked;
-    const start = $("routePicker").value;
-    const starts = start ? [start] : diffFocus ? [] : [...entryIds];
-    model = isolated ? isolateRoutes(sourceModel, data.target, statuses, starts) : sourceModel;
+    const starts = routeEntry ? [routeEntry] : diffFocus ? [] : entries;
+    model = isolated ? isolateRoutes(sourceModel, data.target, statuses, starts, overview?.scopes) : sourceModel;
     const selectable = id => model.nodes.has(id) && (model.nodes.get(id).kind !== "route" || statuses.has("async"));
     history = history.filter(selectable);
     if (!selectable(selected)) selected = history.pop() ?? data.target;
     view = neighborhood(model, selected, full, statuses, [...goalIds].filter(id => model.nodes.has(id)));
+    const methodLinks = view.links;
     $("noRoute").hidden = !isolated || view.edges.length > 0;
     const grouping = $("grouping").querySelector("input:checked").value;
     if (grouping !== "method") {
       model = groupedModel(model, view, grouping, expandedGroups, new Set([selected, data.target, ...goalIds, ...entryIds]));
       view = neighborhood(model, selected, true, statuses, model.nodes.keys());
     }
+    visiblePairs = visibleClassLinks(classLinks, view.ids);
+    picked = pickedPath(methodLinks, data.target, selected, model.representative, overview?.scopes);
     if (!keepLayout) {
       display = placeNodes(model, view, selected, full);
       displayById = new Map(display.map(node => [node.id, node]));
     }
 
+    updateMatches();
     updateLegend();
     const node = model.nodes.get(selected);
     $("title").textContent = node.name;
     $("meta").textContent = node.kind === "route"
       ? routeDetails(node) + "\n\nПубликации\n" + node.publications.map(edge => edge.from + " · " + siteDetails(edge)).join("\n")
-      : [node.id, candidateIds.has(node.id) ? "Возможный вход" : "", node.file + ":" + node.line,
+      : [node.id, candidateIds.has(node.id) ? "Возможный вход" : "", ...(entryDetails.get(node.id) ?? []), node.file + ":" + node.line,
         node.returnType ? "Возвращает " + node.returnType : ""].filter(Boolean).join("\n");
     $("edgeDetails").textContent = "";
     $("list").replaceChildren();
     for (const [id, flag] of [...view.directions].sort((a, b) => a[1] - b[1])) {
-      row($("list"), id, ["", "← ", "→ ", "↔ "][flag] + model.nodes.get(id).name, nodeColor(id));
+      row($("list"), id, ["", "← ", "→ ", "↔ "][flag] + model.nodes.get(id).name, nodeColor(id, false));
     }
     for (const [id, label] of view.contracts) {
       row($("list"), id, label + model.nodes.get(id).name, colors.implements);
@@ -1047,11 +1356,17 @@ function renderGraph(sourceModel) {
     $("all").setAttribute("aria-pressed", String(full));
     counter.textContent = display.length + " из " + sourceModel.nodes.size + " узлов · " + view.edges.length + " из " + sourceModel.edges.length + " связей";
     if (keepLayout) {
-      scheduleLabels();
+      // Refresh styles on the existing objects without restarting the layout.
+      fitOnStop = false;
+      graph.nodeColor(node => nodeColor(node.id)).nodeVal(node => renderedNodeValue(node))
+        .linkColor(link => linkColor(link)).linkWidth(link => linkWidth(link))
+        .linkDirectionalArrowLength(link => arrowLength(link));
+      scheduleScene();
       return;
     }
     fitOnStop = !keepCamera;
-    graph.warmupTicks(full && !isPath ? 65 : 0).cooldownTicks(0).graphData({ nodes: display, links: view.links });
+    const links = diffFocus && $("freeLayout").checked ? [...view.links, ...visiblePairs.map(pair => ({ ...pair }))] : view.links;
+    graph.warmupTicks(full && !isPath ? 65 : 0).cooldownTicks(0).graphData({ nodes: display, links });
     if (keepCamera) {
       scheduleScene();
       return;
@@ -1062,6 +1377,30 @@ function renderGraph(sourceModel) {
     graph.cameraPosition({ x: 0, y: 0, z }, { x: 0, y: 0, z: 0 }, 0);
     if (isPath && full) fitWholeGraph();
     scheduleScene();
+  }
+
+  function centerDiffCamera() {
+    const node = displayById.get(cameraFocus);
+    if (!node || !Number.isFinite(node.x + node.y + node.z)) return;
+    cameraFocus = null;
+    const target = { x: node.x, y: node.y, z: node.z };
+    const position = graph.camera().position.clone().sub(graph.controls().target).add(target);
+    graph.cameraPosition(position, target, 0);
+    scheduleScene();
+  }
+
+  function focusDiffMethod(id) {
+    if (!diffFocus || !overview.diff.components[overview.diff.selected]?.methods.includes(id) || !sourceModel.nodes.has(id)) return false;
+    const canKeepGroups = $("groupMethods").checked || goalIds.has(selected) || entryIds.has(selected);
+    const keepLayout = full && !$("isolateRoute").checked && canKeepGroups && displayById.has(id);
+    diffFocus = data.target = selected = id;
+    overview.diff.method = id;
+    history = [];
+    full = true;
+    draw(keepLayout, true);
+    cameraFocus = id;
+    centerDiffCamera();
+    return true;
   }
 
   function resize() {
@@ -1109,26 +1448,28 @@ function renderGraph(sourceModel) {
     $("implementsFilter").hidden = !model.edges.some(edge => edge.type === "implements");
     $("layoutControls").hidden = false;
     const starts = new Set(sourceModel.edges.filter(edge => edge.highlighted).map(edge => edge.from));
-    const entries = (overview?.entries ?? []).filter(entry => starts.has(entry.name));
-    const chooseEntry = entries.length > 1 || (diffFocus !== null && entries.length === 1);
+    const routeEntries = entries.filter(entry => starts.has(entry.name));
+    const chooseEntry = routeEntries.length > 1 || (diffFocus !== null && routeEntries.length === 1);
     $("routeControls").hidden = starts.size === 0;
     const picker = $("routePicker");
     const dialog = $("routeDialog");
     if (chooseEntry) {
       const names = new Map();
-      for (const { name } of entries) names.set(short(name), (names.get(short(name)) ?? 0) + 1);
+      for (const { name } of routeEntries) names.set(short(name), (names.get(short(name)) ?? 0) + 1);
       let current;
-      for (const { name, label } of [{ name: "" }, ...entries]) {
+      for (const entry of [null, ...routeEntries]) {
+        const { name = "", label, apps } = entry ?? {};
         const option = document.createElement("button");
         option.type = "button";
         const caption = name ? (names.get(short(name)) > 1 ? name : short(name)) : "Все точки входа";
+        const detail = [label !== caption ? label : null, apps?.join(", ")].filter(Boolean).join(" · ");
         option.textContent = caption;
         option.title = name;
         option.setAttribute("aria-pressed", String(!name));
         if (!name) current = option;
-        if (label && label !== caption) {
+        if (detail) {
           const route = document.createElement("small");
-          route.textContent = label;
+          route.textContent = detail;
           option.append(route);
         }
         option.onclick = () => {
@@ -1137,9 +1478,9 @@ function renderGraph(sourceModel) {
           current.setAttribute("aria-pressed", "false");
           current = option;
           current.setAttribute("aria-pressed", "true");
-          picker.value = name;
+          routeEntry = entry;
           picker.querySelector("span").textContent = caption;
-          picker.title = [name, label].filter(Boolean).join("\n");
+          picker.title = [name, detail].filter(Boolean).join("\n");
           full = true;
           draw();
         };
@@ -1166,7 +1507,11 @@ function renderGraph(sourceModel) {
     const defaultDistance = linkForce.distance();
     const defaultCharge = chargeForce.strength();
     let distanceScale = 1;
-    linkForce.distance((link, index, links) => defaultDistance(link, index, links) * distanceScale);
+    linkForce.distance((link, index, links) => {
+      const distance = defaultDistance(link, index, links);
+      if (!compactDiff) return distance * distanceScale;
+      return Math.max(distance, link.structural ? 78 : 56) * distanceScale;
+    });
     // Scale repulsion with distance so dense groups spread with their links.
     chargeForce.strength((node, index, nodes) => defaultCharge(node, index, nodes) * distanceScale ** 2);
     function updateSpacingControls() {
@@ -1203,7 +1548,7 @@ function renderGraph(sourceModel) {
   $("vendorFilter").hidden = mode !== "slice" || !data.nodes.some(node => node.vendor && node.id !== data.target);
   if (mode !== "slice") {
     $("q").hidden = true;
-    $("nodeClickKey").textContent = "Клик по узлу — детали.";
+    $("nodeClickKey").textContent = "Клик по узлу — детали и подсветка пути. Клик по исходному методу снимает подсветку.";
   }
   if (isPath) {
     $("all").textContent = "Весь путь";
@@ -1232,9 +1577,10 @@ function renderGraph(sourceModel) {
     else if (matches.length > 20) $("matches").append("Уточните запрос · найдено " + matches.length);
   }
 
-  $("routeKey").textContent = diffFocus ? "Толстые стрелки — цепочки вызовов выбранного метода."
+  $("routeKey").textContent = diffFocus ? "Толстые стрелки ведут прямо к выбранному методу."
     : "Толстые стрелки — пути от точек входа к цели.";
   draw();
+  if (diffFocus) window.focusDiffMethod = focusDiffMethod;
   $("graphLegend").open = stage.clientWidth >= 900 && stage.clientHeight >= 450;
   $("graphLegend").hidden = false;
 }

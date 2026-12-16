@@ -17,6 +17,11 @@ use PhpParser\ParserFactory;
 /** Finds installed dependencies using Composer's generated maps as data. */
 final class ComposerVendors
 {
+    private const GENERATED_FILES = [
+        'autoload_classmap.php', 'autoload_psr4.php', 'autoload_namespaces.php',
+        'autoload_files.php', 'autoload_real.php', 'autoload_static.php', 'installed.php', 'installed.json',
+    ];
+
     /** @var array<string, true> */
     private array $directories = [];
     /** @var array<string, string> */
@@ -31,6 +36,7 @@ final class ComposerVendors
     private array $hashes = [];
     /** @var list<string> */
     private array $projectInputs = [];
+    private string $rootVendor;
     private ?Parser $parser = null;
 
     public function __construct(
@@ -45,6 +51,7 @@ final class ComposerVendors
             $this->directories[$override] = true;
         }
 
+        $this->rootVendor = $this->projectRoot . '/vendor';
         $this->discover($this->projectRoot, $includeTests);
     }
 
@@ -106,15 +113,39 @@ final class ComposerVendors
             ? $this->installations
             : [$this->override, ...$this->installations];
         foreach (array_unique($directories) as $directory) {
-            foreach ([
-                'autoload_classmap.php', 'autoload_psr4.php', 'autoload_namespaces.php',
-                'autoload_files.php', 'autoload_real.php', 'autoload_static.php', 'installed.php', 'installed.json',
-            ] as $file) {
-                $paths[] = $directory . '/composer/' . $file;
-            }
+            array_push($paths, ...$this->generatedInputs($directory));
         }
 
         return $paths;
+    }
+
+    /** @return list<string> Composer inputs used for PHPStan's project environment. */
+    public function rootAnalysisInputs(): array
+    {
+        return [
+            $this->projectRoot . '/composer.json',
+            $this->projectRoot . '/composer.lock',
+            ...$this->generatedInputs($this->rootVendor),
+        ];
+    }
+
+    /** @return list<string> Inputs used when resolving calls in this installation. */
+    public function scopeInputs(string $directory): array
+    {
+        $paths = $this->generatedInputs($directory);
+
+        foreach (array_keys($this->installations, $directory, true) as $root) {
+            $paths[] = $root . '/composer.json';
+            $paths[] = $root . '/composer.lock';
+        }
+
+        return $paths;
+    }
+
+    /** @return list<string> */
+    private function generatedInputs(string $directory): array
+    {
+        return array_map(static fn (string $file): string => $directory . '/composer/' . $file, self::GENERATED_FILES);
     }
 
     public function classFile(string $class, string $vendor): ?string
@@ -165,6 +196,10 @@ final class ComposerVendors
 
         if (is_string($configured) && $configured !== '' && !str_contains($configured, "\0")) {
             $directory = self::normalizePath(str_starts_with($configured, '/') ? $configured : $root . '/' . $configured);
+
+            if ($root === $this->projectRoot) {
+                $this->rootVendor = $directory;
+            }
 
             if ($directory !== $root && is_dir($directory)) {
                 $this->directories[$directory] = true;

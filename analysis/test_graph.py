@@ -50,20 +50,20 @@ class GraphTest(unittest.TestCase):
         INSERT INTO async VALUES ('app',1,2,'one.php',2,'publish','receive');
         """)
         result = fixture.diff(5, "app", False, 0)
-        self.assertEqual(result["changed"], ["A::change"])
+        self.assertEqual(result["changed"], ["A::change", "B::change"])
         self.assertEqual([group["changed"] for group in result["diff"]["components"]], [2, 1])
         self.assertEqual([group["methods"] for group in result["diff"]["components"]], [["A::change", "B::change"], ["C::change"]])
         self.assertEqual(result["diff"]["removed"], 1)
         self.assertEqual(result["diff"]["nodeCounts"], {"A::change": 5, "B::change": 6, "C::change": 2})
-        self.assertEqual({(edge["src"], edge["dst"]) for edge in result["edges"]}, {(1, 2), (2, 4), (3, 4)})
-        self.assertEqual({method["id"] for method in result["methods"]}, {1, 2, 3, 4})
+        self.assertEqual({(edge["src"], edge["dst"]) for edge in result["edges"]}, {(1, 2), (2, 4), (3, 4), (4, 5)})
+        self.assertEqual({method["id"] for method in result["methods"]}, {1, 2, 3, 4, 5})
         self.assertEqual(result["edges"][-1]["kind"], "async")
         focused = fixture.diff(5, "app", False, 1, "B::change")
         self.assertEqual(focused["diff"]["selected"], 0)
         self.assertEqual(focused["diff"]["method"], "B::change")
         self.assertEqual(focused["target"], "B::change")
-        self.assertEqual(focused["changed"], ["A::change", "B::change"])
-        self.assertEqual({(edge["src"], edge["dst"]) for edge in focused["edges"]}, {(1, 2), (2, 4), (3, 4), (4, 5)})
+        for field in ("changed", "edges", "methods", "entries", "highlighted", "truncated"):
+            self.assertEqual(focused[field], result[field], field)
         other = fixture.diff(5, "app", False, 1)
         self.assertEqual(other["changed"], ["C::change"])
         self.assertEqual({method["id"] for method in other["methods"]}, {6, 7})
@@ -71,8 +71,8 @@ class GraphTest(unittest.TestCase):
         shared = fixture.diff(1, "", True, 0)
         self.assertEqual(shared["diff"]["nodeCounts"]["A::change"], 3)
         self.assertEqual(shared["entries"], [])
-        self.assertEqual(shared["changed"], ["A::change"])
-        self.assertEqual({(edge["src"], edge["dst"]) for edge in shared["edges"]}, {(2, 4), (3, 4)})
+        self.assertEqual(shared["changed"], ["A::change", "B::change"])
+        self.assertEqual({(edge["src"], edge["dst"]) for edge in shared["edges"]}, {(2, 4), (3, 4), (4, 5)})
         self.assertEqual(fixture.diff(0, "app", False, 0, "A::change")["edges"], [])
         scoped_catalog = fixture.diff(1, "app", False, 0)["diff"]
         for absent in ["Isolated::run", "Vendor::run", "Controller::run", "Removed::method"]:
@@ -90,6 +90,56 @@ class GraphTest(unittest.TestCase):
         isolated = fixture.diff(1, "", True, 2)
         self.assertEqual(isolated["changed"], ["Isolated::run"])
         self.assertEqual(isolated["edges"], [])
+
+    def test_diff_attaches_only_isolated_methods_to_a_peer_of_their_class(self):
+        fixture = graph(DIFF_SCHEMA + r"""
+        INSERT INTO methods VALUES
+          (1, 'App\Service::alpha', 'Service.php', 1, 0, 0),
+          (2, 'App\Service::beta', 'Service.php', 2, 0, 0),
+          (3, 'App\Service::orphan', 'Service.php', 3, 0, 0),
+          (4, 'Caller::a', 'Caller.php', 1, 0, 0),
+          (5, 'Caller::b', 'Caller.php', 2, 0, 0),
+          (6, 'Other\Service::one', 'Other.php', 1, 0, 0),
+          (7, 'Other\Service::two', 'Other.php', 2, 0, 0),
+          (8, 'App\funcA', 'func.php', 1, 0, 0),
+          (9, 'App\funcB', 'func.php', 2, 0, 0),
+          (10, 'Other\Service::three', 'Other.php', 3, 0, 0);
+        INSERT INTO changed_methods VALUES (1), (2), (3), (6), (7), (8), (9), (10);
+        INSERT INTO calls VALUES (4,1,'Caller.php',1,'static',0), (5,2,'Caller.php',2,'static',0);
+        """)
+        focused = fixture.diff(1, "", False, 0, r"App\Service::orphan")
+        self.assertEqual(focused["changed"], [r"App\Service::alpha", r"App\Service::orphan"])
+        self.assertEqual(focused["diff"]["classLinks"], [[r"App\Service::orphan", r"App\Service::alpha"]])
+        self.assertEqual([(edge["src"], edge["dst"]) for edge in focused["edges"]], [(4, 1)])
+        self.assertEqual(focused["highlighted"], [0])
+        self.assertEqual(focused["diff"]["nodeCounts"][r"App\Service::orphan"], 1)
+        self.assertEqual([group["methods"] for group in focused["diff"]["components"]], [
+            [r"Other\Service::one", r"Other\Service::three", r"Other\Service::two"],
+            [r"App\Service::alpha", r"App\Service::orphan"],
+            [r"App\Service::beta"], [r"App\funcA"], [r"App\funcB"],
+        ])
+        star = fixture.diff(1, "", False, 0)
+        self.assertEqual(star["edges"], [])
+        self.assertEqual(star["diff"]["classLinks"], [
+            [r"Other\Service::three", r"Other\Service::one"], [r"Other\Service::two", r"Other\Service::one"],
+        ])
+
+    def test_clipped_diff_catalog_does_not_attach_changes_with_callers(self):
+        fixture = graph(DIFF_SCHEMA + """
+        INSERT INTO methods VALUES
+          (1, 'A::alpha', 'A.php', 1, 0, 0), (2, 'A::beta', 'A.php', 2, 0, 0),
+          (3, 'A::orphan', 'A.php', 3, 0, 0), (4, 'Caller::alpha', 'Caller.php', 1, 0, 0),
+          (5, 'Caller::beta', 'Caller.php', 2, 0, 0);
+        INSERT INTO changed_methods VALUES (1), (2), (3);
+        INSERT INTO calls VALUES (4,1,'Caller.php',1,'static',0), (5,2,'Caller.php',2,'static',0);
+        """)
+        with patch("graph.OVERVIEW_LIMIT", (4, 6)):
+            result = fixture.diff(1, "", False, 0, "A::beta")
+        self.assertTrue(result["diff"]["catalogTruncated"])
+        self.assertFalse(result["truncated"])
+        self.assertEqual(result["changed"], ["A::beta"])
+        self.assertEqual(result["diff"]["classLinks"], [])
+        self.assertEqual([(edge["src"], edge["dst"]) for edge in result["edges"]], [(5, 2)])
 
     def test_explicit_diff_method_hidden_in_empty_scope(self):
         fixture = graph(DIFF_SCHEMA + """
@@ -207,11 +257,69 @@ class GraphTest(unittest.TestCase):
         self.assertFalse(self.graph.query("path", 6, 8, "one", start=3)["found"])
         self.assertTrue(self.graph.query("path", 3, 0, "one", start=3)["found"])
         self.assertEqual(self.graph.query("entries", 3, 8, "two")["entries"][0]["id"], 7)
-        self.assertEqual(self.graph.query("entries", 3, 8)["entries"], [])
+        self.assertEqual([(entry["id"], entry["apps"]) for entry in self.graph.query("entries", 3, 8)["entries"]],
+                         [(7, ["two"]), (1, ["one"])])
         with self.assertRaises(LookupError):
             self.graph.query("path", 3, 8, "one", start=7)
         with self.assertRaises(LookupError):
             self.graph.query("neighbors", 5, 1, "one", vendor=False)
+
+    def test_general_entries_merge_registrations_and_keep_routes_in_scope(self):
+        fixture = graph("""
+        INSERT INTO apps VALUES ('two'), ('one');
+        INSERT INTO methods VALUES
+          (1,'Target','a.php',1,0,0), (2,'Entry','a.php',2,0,0), (3,'Relay','a.php',3,0,0),
+          (4,'Disconnected','a.php',4,0,0), (5,'Unavailable','a.php',5,0,0), (6,'Orphan','a.php',6,0,0),
+          (7,'SecondRelay','a.php',7,0,0);
+        INSERT INTO entries VALUES
+          ('',2,'command','shared'), ('two',2,'command','shared'),
+          ('two',2,'command','second label'), ('one',4,'controller','broken'), ('',5,'listener','unavailable');
+        INSERT INTO calls VALUES (2,1,'a.php',7,'static',0), (6,1,'a.php',8,'static',0);
+        INSERT INTO excluded VALUES ('one',2,1,'a.php',7), ('one',6,1,'a.php',8), ('two',6,1,'a.php',8);
+        INSERT INTO async VALUES
+          ('one',2,3,'a.php',9,'publish','one'), ('one',3,1,'a.php',10,'handle','one'),
+          ('two',3,1,'a.php',10,'handle','two'), ('one',4,5,'a.php',11,'hidden','one'),
+          ('one',4,7,'a.php',12,'split','one'), ('two',7,1,'a.php',13,'split','two');
+        INSERT INTO unavailable VALUES ('one',5), ('two',5);
+        """)
+        entries = fixture.query("entries", 1, 8)["entries"]
+        self.assertEqual([(entry["label"], entry["distance"], entry["apps"]) for entry in entries],
+                         [("second label", 1, ["two"]), ("shared", 1, ["one", "two"])])
+        result = fixture.query("overview", 1, 8)
+        self.assertEqual(result["entries"], entries)
+        self.assertIn(6, [method["id"] for method in result["methods"]])
+        self.assertNotIn(4, [method["id"] for method in result["methods"]])
+        first, second = result["scopes"]
+        self.assertEqual([scope["app"] for scope in (first, second)], ["one", "two"])
+        self.assertEqual([result["edges"][i]["queue"] for i in first["highlighted"]], ["one", "one"])
+        self.assertEqual([result["edges"][i]["queue"] for i in second["highlighted"]], [None])
+        self.assertEqual(len(result["highlighted"]), 3)
+        short = fixture.query("overview", 1, 1)
+        self.assertTrue(short["truncated"])
+        self.assertEqual(short["entries"][1]["apps"], ["two"])
+        self.assertEqual(fixture.query("overview", 5, 8)["entries"], [])
+        self.assertEqual(fixture.query("entries", 5, 8)["entries"], [])
+
+    def test_general_overview_does_not_admit_stranded_app_edges_at_node_limit(self):
+        fixture = graph("""
+        INSERT INTO apps VALUES ('one'), ('two');
+        INSERT INTO methods VALUES
+          (1,'Target','a.php',1,0,0), (2,'Caller','a.php',2,0,0), (3,'Relay','a.php',3,0,0),
+          (4,'Clipped','a.php',4,0,0), (5,'Other','a.php',5,0,0);
+        INSERT INTO async VALUES
+          ('one',2,1,'a.php',1,'one','queue'), ('one',3,1,'a.php',2,'one','queue'), ('one',5,1,'a.php',3,'one','queue'),
+          ('two',4,1,'a.php',4,'two','queue'), ('two',3,4,'a.php',5,'two','queue'), ('two',2,3,'a.php',6,'two','queue');
+        INSERT INTO entries VALUES ('one',2,'queue','one'), ('two',2,'queue','two');
+        """)
+        with patch("graph.OVERVIEW_LIMIT", (4, 8)), patch("graph.ENTRY_LIMIT", 1):
+            overview = fixture.query("overview", 1, 8)
+            self.assertTrue(overview["truncated"])
+            self.assertEqual([edge["route"] for edge in overview["edges"]], ["one", "one", "one"])
+            self.assertEqual(overview["scopes"][1]["edges"], [])
+            self.assertEqual([entry["label"] for entry in overview["entries"]], ["one"])
+            entries = fixture.query("entries", 1, 8)
+            self.assertTrue(entries["truncated"])
+            self.assertEqual(len(entries["entries"]), 1)
 
     def test_structural_entries_require_full_graph_in_degree(self):
         plain = graph("""

@@ -22,6 +22,7 @@ final class CompiledContainerMetadata
     private const MESSAGE_BUS = 'Symfony\Component\Messenger\MessageBus';
     private const SEND_MESSAGE = 'Symfony\Component\Messenger\Middleware\SendMessageMiddleware';
     private const HANDLER_DESCRIPTOR = 'Symfony\Component\Messenger\Handler\HandlerDescriptor';
+    private const EVENT_DISPATCHER = 'Symfony\Component\EventDispatcher\EventDispatcher';
 
     private readonly SimpleXMLElement $xml;
     private readonly string $namespace;
@@ -72,7 +73,7 @@ final class CompiledContainerMetadata
             'senders' => $senders,
             'handlers' => $handlers,
             'transports' => array_filter($container->transports),
-            'taggedEntries' => iterator_to_array($container->taggedEntries()),
+            'taggedEntries' => iterator_to_array($container->taggedEntries(), false),
             'controllers' => iterator_to_array($container->controllers($routes, $services)),
         ];
     }
@@ -230,6 +231,11 @@ final class CompiledContainerMetadata
             if ($service === null || $class === '' || $this->attribute($service, 'abstract') === 'true') {
                 continue;
             }
+
+            if ($id === 'event_dispatcher' || $class === self::EVENT_DISPATCHER) {
+                yield from $this->dispatcherListeners($service);
+            }
+
             $commands = [];
             foreach ($this->children($service)->tag as $tag) {
                 $name = $this->attribute($tag, 'name');
@@ -251,6 +257,41 @@ final class CompiledContainerMetadata
                 foreach (array_keys($commands ?: [$id => true]) as $label) {
                     yield [$class, 'execute', 'command', (string) $label];
                 }
+            }
+        }
+    }
+
+    /** @return iterable<array{string, string, string, string}> */
+    private function dispatcherListeners(SimpleXMLElement $dispatcher): iterable
+    {
+        foreach ($this->children($dispatcher)->call as $call) {
+
+            if ($this->attribute($call, 'method') !== 'addListener') {
+                continue;
+            }
+
+            $args = $this->children($call)->argument;
+            $event = $this->stringArgument($args[0] ?? null);
+            $callback = $args[1] ?? null;
+
+            if ($event === null || $this->attribute($callback, 'type') !== 'collection') {
+                continue;
+            }
+
+            $parts = $this->children($callback)->argument;
+
+            if ($parts->count() !== 2) {
+                continue;
+            }
+
+            $service = $this->attribute($parts[0], 'type') === 'service_closure'
+                ? $this->definition($this->attribute($parts[0], 'id'))
+                : $this->argumentService($parts[0]);
+            $class = $this->className($service);
+            $method = $this->stringArgument($parts[1]);
+
+            if ($class !== '' && $method !== null && $this->attribute($service, 'abstract') !== 'true') {
+                yield [$class, $method, 'listener', $event];
             }
         }
     }

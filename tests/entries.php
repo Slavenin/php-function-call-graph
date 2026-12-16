@@ -38,6 +38,7 @@ final class OtherWorker { public function __invoke(): void {} }
 final class LegacyWorker { public function consume(): void {} }
 final class Controller { public function action(): void {} }
 final class Listener { public function onEvent(): void {} }
+final class Subscriber { public function onCreated(): void {} }
 final class Command
 {
     public function __construct(private MessageBus $bus) {}
@@ -83,6 +84,52 @@ PHP);
     <service id="controller.alias" alias="controller"/>
     <service id="listener" class="EntryFixture\Listener">
       <tag name="kernel.event_listener" event="test.event" method="onEvent"/>
+    </service>
+    <service id="subscriber" class="EntryFixture\Subscriber">
+      <tag name="kernel.event_subscriber"/>
+    </service>
+    <service id="subscriber.alias" alias="subscriber"/>
+    <service id="event_dispatcher" class="EntryFixture\DecoratedDispatcher">
+      <call method="addListener">
+        <argument>EntryFixture\Created</argument>
+        <argument type="collection">
+          <argument type="service_closure" id="subscriber.alias"/>
+          <argument>onCreated</argument>
+        </argument>
+        <argument>10</argument>
+      </call>
+      <call method="addListener">
+        <argument>test.event</argument>
+        <argument type="collection">
+          <argument type="service" id="listener"/>
+          <argument>onEvent</argument>
+        </argument>
+      </call>
+      <call method="addListener">
+        <argument>missing.service</argument>
+        <argument type="collection">
+          <argument type="service_closure" id="unknown"/>
+          <argument>onCreated</argument>
+        </argument>
+      </call>
+    </service>
+    <service id="custom.dispatcher" class="Symfony\Component\EventDispatcher\EventDispatcher">
+      <call method="addListener">
+        <argument>test.other</argument>
+        <argument type="collection">
+          <argument type="service" id="subscriber"/>
+          <argument>onCreated</argument>
+        </argument>
+      </call>
+    </service>
+    <service id="unrelated" class="EntryFixture\Other">
+      <call method="addListener">
+        <argument>unrelated</argument>
+        <argument type="collection">
+          <argument type="service" id="listener"/>
+          <argument>onEvent</argument>
+        </argument>
+      </call>
     </service>
     <service id="rabbitmq" class="ExampleVendor\DeploymentInfo\ResourcesCollections\OldSoundConsumersCollection">
       <call method="addRecord">
@@ -181,23 +228,28 @@ throw new RuntimeException('Route cache must not be executed');
 return ['test.request' => [[], ['_controller' => 'controller.alias::action']]];
 PHP);
     $metadata = new MetadataCache(true, $project . '/.cache');
+    // The previous reader cached the same XML without dispatcher registrations.
+    $metadata->remember('symfony-container', $xml, hash_file('sha256', $xml) . ':' . hash_file('sha256', $routes),
+        static fn (): array => ['taggedEntries' => [], 'consumers' => [], 'senders' => [], 'handlers' => [], 'controllers' => []]);
     $container = new CompiledContainer($xml, $metadata);
     $cacheFiles = glob($project . '/.cache/*/*.json');
     same(1, count($cacheFiles));
     same(false, str_contains(file_get_contents($cacheFiles[0]), 'fixture-password'));
     $entries = [];
     foreach ($container->entries($index) as $entry) {
-        $entries[$entry['kind'] . '/' . $entry['label'] . '/' . $entry['method']] = true;
+        $entries[] = $entry['kind'] . '/' . $entry['label'] . '/' . $entry['method'];
     }
-    ksort($entries);
+    sort($entries);
     same([
         'command/test:publish/EntryFixture\Command::execute',
         'controller/test.request/EntryFixture\Controller::action',
+        'listener/EntryFixture\Created/EntryFixture\Subscriber::onCreated',
         'listener/test.event/EntryFixture\Listener::onEvent',
+        'listener/test.other/EntryFixture\Subscriber::onCreated',
         'queue/jobs/EntryFixture\OtherWorker::__invoke',
         'queue/jobs/EntryFixture\Worker::__invoke',
         'queue/legacy.queue/EntryFixture\LegacyWorker::consume',
-    ], array_keys($entries));
+    ], $entries);
 
     $edges = iterator_to_array($container->asyncEdges($index));
     same(['EntryFixture\Command::execute', 'EntryFixture\Command::envelope'], array_column($edges, 'from'));

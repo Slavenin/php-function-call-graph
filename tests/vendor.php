@@ -57,9 +57,19 @@ file_put_contents($second . '/Resources/config/services.xml', '<container><servi
 try {
     $indexer = new ProjectIndexer();
     $resolved = [];
-    $progress = static function (string $event, array $context = []) use (&$resolved): void {
+    $rechecked = [];
+    $composerChanges = [];
+    $progress = static function (string $event, array $context = []) use (&$resolved, &$rechecked, &$composerChanges): void {
+        if ($event === 'current') {
+            $rechecked[] = $context['file'];
+        }
+
         if ($event === 'message' && str_starts_with($context['message'], 'Resolved calls cache: ')) {
             $resolved[] = $context['message'];
+        }
+
+        if ($event === 'message' && str_starts_with($context['message'], 'Composer inputs changed')) {
+            $composerChanges[] = $context['message'];
         }
     };
     $analyze = static fn (bool $includeVendor, int $depth = 1, ?string $directory = null, ?string $target = null)
@@ -80,6 +90,37 @@ try {
         expect(!isset($shallow->classes['VendorFixture\Second']) && !isset($shallow->classes['VendorFixture\Unused']), 'Depth one must not load other classes used by vendor bodies');
         expect($resolved === array_fill(0, 2, "Resolved calls cache: $hits/1 files reused"), 'Each installation warms its own resolution cache');
     }
+
+    $nestedManifest = $project . '/second/composer.json';
+    $manifest = file_get_contents($nestedManifest);
+    file_put_contents($nestedManifest, '{"config":{"vendor-dir":"custom/packages"},"description":"changed"}');
+    file_put_contents($project . '/second/composer.lock', '{}');
+    $resolved = $rechecked = $composerChanges = [];
+    $analyze(true);
+    expect($rechecked === [], 'Changes to nested Composer manifests and locks reuse PHPStan results');
+    expect($resolved === ['Resolved calls cache: 1/1 files reused', 'Resolved calls cache: 0/1 files reused'], 'Only the changed installation refreshes resolved calls');
+    expect($composerChanges === ['Composer inputs changed for call resolution: ' . $second], 'Progress identifies the affected installation');
+    file_put_contents($nestedManifest, $manifest);
+    unlink($project . '/second/composer.lock');
+    $analyze(true);
+
+    $map = $second . '/composer/autoload_classmap.php';
+    $mapSource = file_get_contents($map);
+    file_put_contents($second . '/Replacement.php', str_replace('Second::called();', '', $outer));
+    file_put_contents($map, str_replace('/Outer.php', '/Replacement.php', $mapSource));
+    $resolved = $rechecked = [];
+    $remapped = $analyze(true);
+    expect($rechecked === [], 'Changes to a nested generated autoload map reuse PHPStan results');
+    expect($resolved === ['Resolved calls cache: 1/1 files reused', 'Resolved calls cache: 0/1 files reused'], 'Remapping a dependency preserves the neighboring installation’s resolved targets');
+    $remappedId = 'VendorFixture\Outer::called@' . hash_file('sha256', $second . '/Replacement.php');
+    expect(array_column($remapped->methods['second\run()']->calls, 'callee') === [$remappedId], 'A warm cache follows the new classmap path');
+    $coldRemapped = $indexer->index($project, true, [], useCache: false);
+    foreach (['first\run()', 'second\run()'] as $entry) {
+        expect($remapped->methods[$entry]->calls == $coldRemapped->methods[$entry]->calls, 'Remapped calls match a cache-free build');
+    }
+    file_put_contents($map, $mapSource);
+    unlink($second . '/Replacement.php');
+    $analyze(true);
 
     $appFile = $project . '/second/App.php';
     $appSource = file_get_contents($appFile);
@@ -206,6 +247,31 @@ try {
     fclose($pipes[1]);
     expect(proc_close($process) === 0, 'Cache-free CLI run failed: ' . $message);
     expect(!file_exists($cliCache), '--no-cache must skip all cache writes, including Composer metadata');
+
+    rename($second . '/composer', $second . '/.composer-disabled');
+    $single = $analyze(true);
+    expect(array_column($single->methods['first\run()']->calls, 'callee') === ['VendorFixture\Outer::called'], 'One installation retains the short vendor method ID');
+    expect($single->methods['second\run()']->calls === [], 'Sources outside the sole installation do not gain vendor targets');
+    file_put_contents($project . '/first/composer.lock', '{}');
+    $resolved = $rechecked = [];
+    $single = $analyze(true);
+    sort($resolved);
+    expect($resolved === ['Resolved calls cache: 0/1 files reused', 'Resolved calls cache: 1/1 files reused'], 'Changing the sole installation keeps the unscoped resolution warm');
+    expect($rechecked === [], 'Changing the sole nested installation skips PHPStan');
+    $target = $analyze(true, target: 'VendorFixture\Unused::called');
+    expect($target->methods['VendorFixture\Unused::called']->calls === [], 'A shallow target can load a vendor leaf with no project callers');
+    $coldSingle = $indexer->index($project, true, [], useCache: false);
+    foreach (['first\run()', 'second\run()'] as $entry) {
+        expect($single->methods[$entry]->calls == $coldSingle->methods[$entry]->calls, 'Single-installation calls match a cache-free build');
+    }
+
+    rename($second . '/.composer-disabled', $second . '/composer');
+    file_put_contents($project . '/composer.json', '{"config":{"vendor-dir":"second/custom/packages"}}');
+    $analyze(true, directory: $first);
+    file_put_contents($second . '/composer/installed.json', '{"packages":[]}');
+    $rechecked = [];
+    $analyze(true, directory: $first);
+    expect(count($rechecked) === 2, 'The root Composer installation invalidates PHPStan even with a vendor lookup override');
 } finally {
     $entries = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($workspace, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);
     foreach ($entries as $entry) {
