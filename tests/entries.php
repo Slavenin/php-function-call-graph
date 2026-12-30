@@ -29,6 +29,9 @@ namespace EntryFixture;
 
 use Symfony\Component\Messenger\Envelope;
 use Symfony\Component\Messenger\MessageBus;
+use Symfony\Component\Messenger\Stamp\DelayStamp;
+use Symfony\Component\Messenger\Stamp\ReceivedStamp;
+use Symfony\Component\Messenger\Stamp\TransportNamesStamp;
 
 interface AsyncMessage {}
 final class Job implements AsyncMessage {}
@@ -44,9 +47,54 @@ final class Command
     public function __construct(private MessageBus $bus) {}
     public function execute(): void { $this->bus->dispatch(new Job()); }
     public function envelope(): void { $this->bus->dispatch(new Envelope(new Job(), [])); }
+    public function defer(AsyncMessage $message, ?int $delay): void
+    {
+        $stamps = [];
+        if ($delay !== null) {
+            $stamps[] = new DelayStamp($delay);
+        }
+        $this->bus->dispatch(new Envelope($message, $stamps));
+    }
+    public function local(): void
+    {
+        $message = new Job();
+        $this->bus->dispatch(new Envelope($message));
+    }
+    public function direct(AsyncMessage $message): void
+    {
+        $this->bus->dispatch($message, [new DelayStamp(1)]);
+    }
+    public function named(): void
+    {
+        $this->bus->dispatch(stamps: [new DelayStamp(1)], message: new Envelope(stamps: [], message: new Job()));
+    }
     public function sync(): void { $this->bus->dispatch(new SyncJob()); }
     public function dynamic(object $message): void { $this->bus->dispatch($message); }
     public function stamped(): void { $this->bus->dispatch(new Envelope(new Job(), [new OtherWorker()])); }
+    public function received(): void { $this->bus->dispatch(new Envelope(new Job(), [new ReceivedStamp('jobs')])); }
+    public function otherTransport(): void { $this->bus->dispatch(new Job(), [new TransportNamesStamp('different')]); }
+    public function unknownStamps(array $stamps): void { $this->bus->dispatch(new Envelope(new Job(), $stamps)); }
+    public function changedStamps(bool $useOther): void
+    {
+        $stamps = [];
+        if ($useOther) {
+            $stamps[] = new TransportNamesStamp('different');
+        }
+        $this->bus->dispatch(new Job(), $stamps);
+    }
+    public function ambiguous(AsyncMessage $message, bool $useOther): void
+    {
+        if ($useOther) {
+            $message = new SyncJob();
+        }
+        $this->bus->dispatch($message);
+    }
+    public function nested(): void
+    {
+        $message = new Job();
+        $deferred = function () use ($message) { $this->bus->dispatch($message); };
+    }
+    public function byReference(AsyncMessage &$message): void { $this->bus->dispatch($message); }
     public function conflict(): void { $this->bus->dispatch(new Job()); $this->bus->dispatch(new SyncJob()); }
 }
 interface Handler { public function handle(): void; }
@@ -185,7 +233,7 @@ PHP);
     </service>
     <service id="main.bus.messenger.handlers_locator" class="Symfony\Component\Messenger\Handler\HandlersLocator">
       <argument type="collection">
-        <argument key="EntryFixture\Job" type="iterator">
+        <argument key="EntryFixture\AsyncMessage" type="iterator">
           <argument type="service" id="worker.descriptor"/>
           <argument type="service" id="worker.other.transport"/>
         </argument>
@@ -229,7 +277,7 @@ return ['test.request' => [[], ['_controller' => 'controller.alias::action']]];
 PHP);
     $metadata = new MetadataCache(true, $project . '/.cache');
     // The previous reader cached the same XML without dispatcher registrations.
-    $metadata->remember('symfony-container', $xml, hash_file('sha256', $xml) . ':' . hash_file('sha256', $routes),
+    $metadata->remember('symfony-container', $xml, 'v2:' . hash_file('sha256', $xml) . ':' . hash_file('sha256', $routes),
         static fn (): array => ['taggedEntries' => [], 'consumers' => [], 'senders' => [], 'handlers' => [], 'controllers' => []]);
     $container = new CompiledContainer($xml, $metadata);
     $cacheFiles = glob($project . '/.cache/*/*.json');
@@ -252,11 +300,14 @@ PHP);
     ], $entries);
 
     $edges = iterator_to_array($container->asyncEdges($index));
-    same(['EntryFixture\Command::execute', 'EntryFixture\Command::envelope'], array_column($edges, 'from'));
-    same(['EntryFixture\Worker::__invoke', 'EntryFixture\Worker::__invoke'], array_column($edges, 'to'));
-    same(['jobs', 'jobs'], array_column($edges, 'route'));
-    same(['physical.jobs', 'physical.jobs'], array_column($edges, 'queue'));
-    same(['static', 'static'], array_column($edges, 'evidence'));
+    $senders = array_map(static fn (string $method): string => 'EntryFixture\Command::' . $method,
+        ['execute', 'envelope', 'defer', 'local', 'direct', 'named']);
+    $count = count($senders);
+    same($senders, array_column($edges, 'from'));
+    same(array_fill(0, $count, 'EntryFixture\Worker::__invoke'), array_column($edges, 'to'));
+    same(array_fill(0, $count, 'jobs'), array_column($edges, 'route'));
+    same(array_fill(0, $count, 'physical.jobs'), array_column($edges, 'queue'));
+    same(array_fill(0, $count, 'static'), array_column($edges, 'evidence'));
 
     $bindings = iterator_to_array($container->bindings($index));
     same(['EntryFixture\Bound::run'], array_column($bindings, 'caller'));
@@ -270,16 +321,80 @@ PHP);
     same(array_map('get_object_vars', $edges), array_map('get_object_vars', $warmEdges));
     same($container->diagnostics(), $warm->diagnostics());
 
+    $cacheDir = $project . '/.cache';
+    $indexer = new ProjectIndexer();
+    $indexer->index($project, false, [], cacheDir: $cacheDir);
+    $cache = new PDO('sqlite:' . glob($cacheDir . '/index-*/index.sqlite')[0]);
+    $record = $cache->query('SELECT proxyFacts, declarations, hash, generation FROM files')->fetch(PDO::FETCH_ASSOC);
+    $legacy = json_decode($record['proxyFacts'], true, flags: JSON_THROW_ON_ERROR)['classes'];
+    foreach ($legacy as &$class) {
+        foreach ($class[3] as &$call) {
+            $call[4] = null;
+        }
+        unset($call);
+    }
+    unset($class);
+    $cache->prepare('UPDATE files SET proxyFacts = ?')->execute([json_encode($legacy, JSON_THROW_ON_ERROR)]);
+    $cached = $indexer->index($project, false, [], cacheDir: $cacheDir);
+    same($senders, array_column(iterator_to_array($container->asyncEdges($cached)), 'from'));
+    same($record, $cache->query('SELECT proxyFacts, declarations, hash, generation FROM files')->fetch(PDO::FETCH_ASSOC));
+    $cache = null;
+    $cached = $indexer->index($project, false, [], cacheDir: $cacheDir);
+    rename($source, $source . '.bak');
+
+    try {
+        same($senders, array_column(iterator_to_array($container->asyncEdges($cached)), 'from'));
+    } finally {
+        rename($source . '.bak', $source);
+    }
+
+    $xmlSource = file_get_contents($xml);
+    $transport = <<<'XML'
+        <service id="messenger.transport.jobs" class="Symfony\Component\Messenger\Transport\TransportInterface">
+          <argument>amqp://fixture-user:fixture-password@local</argument>
+          <argument type="collection">
+            <argument key="queues" type="collection">
+              <argument key="physical.jobs" type="collection"/>
+            </argument>
+          </argument>
+        </service>
+    XML;
+    $options = '<argument type="collection"><argument key="queues" type="collection"><argument key="explicit.jobs" type="collection"/></argument></argument>';
+    $cases = [
+        ['amqp://local/vhost/path.jobs', '', 'path.jobs'],
+        ['amqps://local/just-vhost', '', 'messages'],
+        ['amqp://', '', 'messages'],
+        ['%env(resolve:AMQP_URL)%/suffix.jobs', '', 'suffix.jobs'],
+        ['%env(RABBITMQ_URL)%', '', null],
+        ['%env(RABBITMQ_URL)%/%env(JOBS_EXCHANGE)%', '', null],
+        ['redis://local/stream', '', null],
+        ['amqp://local/vhost/path.jobs', $options, 'explicit.jobs'],
+        ['amqp://local/vhost/path.jobs', '<argument type="collection"><argument key="queues" type="collection"/></argument>', null],
+        ['amqp://local/vhost/path.jobs', str_replace('explicit.jobs', '%dynamic.queue%', $options), null],
+        ['amqp://local/vhost/path.jobs?queues[query.jobs][flags]=2', '', 'query.jobs'],
+        ['amqp://local/vhost/path.jobs?queues[query.jobs][flags]=2', $options, null],
+        ['amqp://local/vhost/path.jobs?queues[explicit.jobs][flags]=2', $options, 'explicit.jobs'],
+    ];
+    foreach ($cases as [$dsn, $optionsXml, $queue]) {
+        $definition = '<service id="messenger.transport.jobs" class="Symfony\Component\Messenger\Transport\TransportInterface">'
+            . '<argument>' . htmlspecialchars($dsn, ENT_QUOTES | ENT_XML1) . '</argument>' . $optionsXml . '</service>';
+        $sourceXml = str_replace($transport, $definition, $xmlSource, $replacements);
+        same(1, $replacements);
+        file_put_contents($otherXml, $sourceXml);
+        $resolved = new CompiledContainer($otherXml, $metadata);
+        same(array_fill(0, $count, $queue), array_column(iterator_to_array($resolved->asyncEdges($index)), 'queue'));
+    }
+
     $other = str_replace(['physical.jobs', 'key="$handler" id="preferred"'], ['other.jobs', 'key="$handler" id="alternative"'], file_get_contents($xml));
     file_put_contents($otherXml, $other);
     $second = new CompiledContainer($otherXml, $metadata);
-    same(['other.jobs', 'other.jobs'], array_column(iterator_to_array($second->asyncEdges($index)), 'queue'));
+    same(array_fill(0, $count, 'other.jobs'), array_column(iterator_to_array($second->asyncEdges($index)), 'queue'));
     same(['EntryFixture\Alternative::handle'], array_column(iterator_to_array($second->bindings($index)), 'target'));
-    same(['physical.jobs', 'physical.jobs'], array_column(iterator_to_array((new CompiledContainer($xml, $metadata))->asyncEdges($index)), 'queue'));
+    same(array_fill(0, $count, 'physical.jobs'), array_column(iterator_to_array((new CompiledContainer($xml, $metadata))->asyncEdges($index)), 'queue'));
 
     file_put_contents($xml, $other);
     $changed = new CompiledContainer($xml, $metadata);
-    same(['other.jobs', 'other.jobs'], array_column(iterator_to_array($changed->asyncEdges($index)), 'queue'));
+    same(array_fill(0, $count, 'other.jobs'), array_column(iterator_to_array($changed->asyncEdges($index)), 'queue'));
     same(['EntryFixture\Alternative::handle'], array_column(iterator_to_array($changed->bindings($index)), 'target'));
 
     $controllerLabels = static fn (CompiledContainer $app): array => array_column(array_filter(

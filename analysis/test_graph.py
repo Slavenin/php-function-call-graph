@@ -32,6 +32,67 @@ def graph(sql):
 
 
 class GraphTest(unittest.TestCase):
+    def test_unlimited_depth_reaches_a_long_route_with_a_cycle(self):
+        fixture = graph(DIFF_SCHEMA + """
+        WITH RECURSIVE steps(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM steps WHERE n < 81)
+        INSERT INTO methods SELECT n, 'hop' || n, 'chain.php', n, 0, 0 FROM steps;
+        INSERT INTO calls SELECT id, id + 1, file, line, 'static', 0 FROM methods WHERE id < 81;
+        INSERT INTO calls VALUES (81, 45, 'chain.php', 81, 'static', 0);
+        INSERT INTO entries VALUES ('', 1, 'controller', 'route');
+        INSERT INTO changed_methods VALUES (81);
+        """)
+        for depth in (-1, 80, 9223372036854775807):
+            with self.subTest(depth=depth):
+                result = fixture.query("overview", 81, depth)
+                self.assertEqual(len(result["highlighted"]), 80)
+                self.assertFalse(result["truncated"])
+                self.assertEqual(len(fixture.query("path", 81, depth, start=1)["edges"]), 80)
+                self.assertEqual(len(fixture.diff(depth, "", True, 0)["methods"]), 81)
+        self.assertTrue(fixture.query("overview", 81, 32)["truncated"])
+        self.assertFalse(fixture.query("path", 81, 32, start=1)["found"])
+        self.assertEqual(len(fixture.diff(0, "", True, 0)["methods"]), 1)
+
+    def test_equal_routes_keep_distinct_transports_in_the_general_graph(self):
+        fixture = graph(DIFF_SCHEMA + """
+        ALTER TABLE async ADD COLUMN transport TEXT;
+        INSERT INTO apps VALUES ('first'), ('second');
+        INSERT INTO methods VALUES (1, 'Controller::run', 'one.php', 1, 0, 0), (2, 'Handler::run', 'one.php', 5, 0, 0);
+        INSERT INTO entries VALUES ('first', 1, 'controller', 'route'), ('second', 1, 'controller', 'route');
+        INSERT INTO changed_methods VALUES (2);
+        INSERT INTO async VALUES ('first', 1, 2, 'one.php', 3, 'logical', 'shared', 'red'),
+          ('first', 1, 2, 'one.php', 3, 'logical', 'shared', 'green'),
+          ('second', 1, 2, 'one.php', 3, 'logical', 'shared', 'blue');
+        """)
+        for app, transports in [("", ["blue", "green", "red"]), ("first", ["green", "red"]), ("second", ["blue"])]:
+            with self.subTest(app=app):
+                result = fixture.query('overview', 2, 4, app)
+                self.assertEqual(sorted(edge['transport'] for edge in result['edges']), transports)
+                if app:
+                    diff = fixture.diff(4, app, True, 0)
+                    self.assertEqual(diff['diff']['nodeCounts']['Handler::run'], 2 + len(transports))
+
+    def test_synchronous_bus_calls_are_static_and_scoped(self):
+        fixture = graph("""
+        CREATE TABLE bus_calls(app TEXT, src INT, dst INT, file TEXT, line INT);
+        INSERT INTO apps VALUES ('first'), ('second');
+        INSERT INTO methods VALUES
+          (1, 'Controller::run', 'one.php', 1, 0, 0), (2, 'Adapter::dispatch', 'one.php', 3, 0, 0),
+          (3, 'SharedHandler::run', 'one.php', 5, 0, 0), (4, 'OtherHandler::run', 'one.php', 7, 0, 0);
+        INSERT INTO entries VALUES ('first', 1, 'controller', 'route'), ('second', 1, 'controller', 'route');
+        INSERT INTO calls VALUES (1, 2, 'one.php', 2, 'static', 0);
+        INSERT INTO bus_calls VALUES ('first', 2, 3, 'one.php', 4), ('second', 2, 4, 'one.php', 4);
+        """)
+        for app, handler in [('first', 3), ('second', 4)]:
+            with self.subTest(app=app):
+                result = fixture.query('overview', handler, 4, app)
+                self.assertEqual(len(result['entries']), 1)
+                self.assertEqual(len(result['highlighted']), 2)
+                edge = next(edge for edge in result['edges'] if edge['dst'] == handler)
+                self.assertEqual((edge['src'], edge['kind'], edge['evidence'], edge['route'], edge['queue']),
+                                 (2, 'call', 'static', None, None))
+                foreign = 4 if handler == 3 else 3
+                self.assertEqual(fixture.query('neighbors', foreign, 2, app)['edges'], [])
+
     def test_branch_diff_keeps_connected_routes_and_isolated_changes(self):
         fixture = graph(DIFF_SCHEMA + """
         INSERT INTO changed_methods VALUES (4), (5), (7), (8), (9);

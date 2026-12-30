@@ -157,9 +157,10 @@ function renderGraph() {
   for (const edge of data.edges) {
     if (!byId.has(edge.from) || !byId.has(edge.to)) continue;
     const type = edge.kind === "async" ? "async" : edge.evidence;
-    const key = JSON.stringify([edge.from, edge.to, type, edge.route, edge.queue]);
+    const key = JSON.stringify([edge.from, edge.to, type, edge.route, edge.queue, edge.transport]);
     if (!groups.has(key)) {
-      groups.set(key, { id: "edge-" + groups.size, source: edge.from, target: edge.to, type, route: edge.route, queue: edge.queue, sites: [] });
+      groups.set(key, { id: "edge-" + groups.size, source: edge.from, target: edge.to, type, route: edge.route,
+        queue: edge.queue, transport: edge.transport, sites: [] });
     }
     groups.get(key).sites.push(edge);
   }
@@ -410,8 +411,9 @@ function renderGraph() {
   }
 
   function edgeDetails(edge) {
-    const {source, target, type, route, queue, sites} = edge.data();
-    return [source + " → " + target, labels[type] + (route ? " · " + route : ""), ...(queue ? ["Очередь: " + queue] : []), ...sites.map(site =>
+    const {source, target, type, route, queue, transport, sites} = edge.data();
+    return [source + " → " + target, labels[type] + (route ? " · " + route : ""),
+      ...(queue ? ["Очередь: " + queue] : []), ...(transport ? ["Транспорт: " + transport] : []), ...sites.map(site =>
       (site.file ? site.file + ":" + site.line : "Место вызова неизвестно")
       + (site.hits ? " · Выполнений: " + site.hits : "")
     )].join("\n");

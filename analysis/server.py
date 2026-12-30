@@ -129,7 +129,9 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("Unknown action")
         if (action == "path") != ("start" in params):
             raise ValueError("Invalid start")
-        depth = number(params.get("depth", ""), 0, 32)
+        max_id = (1 << 63) - 1
+        depth_param = params.get("depth", "")
+        depth = -1 if depth_param == "-1" else number(depth_param, 0, max_id)
         vendor = number(params.get("vendor", "1"), 0, 1) == 1
         app = params.get("app", "")
         if action == "diff":
@@ -140,7 +142,6 @@ class Handler(BaseHTTPRequestHandler):
         if params.keys() & {"component", "diffMethod"}:
             raise ValueError("Unexpected diff parameter")
 
-        max_id = (1 << 63) - 1
         target = number(params.get("target", ""), 1, max_id)
         start = number(params["start"], 1, max_id) if action == "path" else None
         graph = self.server.snapshot.get()
@@ -153,11 +154,11 @@ class Handler(BaseHTTPRequestHandler):
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     snapshot = Snapshot(Path(os.environ.get("PHP_CALL_GRAPH_DB", "/graph/graph.sqlite")))
-    try:
-        snapshot.get()
-    except (OSError, RuntimeError) as error:
-        logging.warning("Waiting for graph index: %s", error)
     with AnalysisServer(("0.0.0.0", 8095), snapshot) as server:
+        try:
+            snapshot.get()
+        except (OSError, RuntimeError) as error:
+            logging.warning("Waiting for graph index: %s", error)
         server.serve_forever()
 
 

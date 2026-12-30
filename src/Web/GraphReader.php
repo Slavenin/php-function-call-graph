@@ -24,6 +24,10 @@ final class GraphReader
     private const OVERVIEW_EDGES = 6000;
 
     private readonly PDO $db;
+    private readonly bool $hasBusCalls;
+    private readonly bool $hasWarnings;
+    private readonly bool $hasSettings;
+    private readonly bool $hasTransport;
 
     public function __construct(string $file, private readonly string $app = '', private readonly bool $vendor = true)
     {
@@ -32,6 +36,11 @@ final class GraphReader
         }
 
         $this->db = new PDO('sqlite:' . $file, options: [PDO::SQLITE_ATTR_OPEN_FLAGS => PDO::SQLITE_OPEN_READONLY]);
+        $tables = $this->db->query("SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN ('bus_calls', 'app_warnings', 'settings')")->fetchAll(PDO::FETCH_COLUMN);
+        $this->hasBusCalls = in_array('bus_calls', $tables, true);
+        $this->hasWarnings = in_array('app_warnings', $tables, true);
+        $this->hasSettings = in_array('settings', $tables, true);
+        $this->hasTransport = (bool) $this->db->query("SELECT 1 FROM pragma_table_info('async') WHERE name = 'transport'")->fetchColumn();
 
         if ($app !== '' && !in_array($app, $this->apps(), true)) {
             throw new OutOfBoundsException('Приложение отсутствует в индексе.');
@@ -42,6 +51,19 @@ final class GraphReader
     public function apps(): array
     {
         return $this->db->query("SELECT app FROM apps WHERE app <> '' ORDER BY app")->fetchAll(PDO::FETCH_COLUMN);
+    }
+
+    /** @return list<array{app: string, message: string}> */
+    public function warnings(): array
+    {
+        return $this->hasWarnings ? $this->db->query('SELECT app, message FROM app_warnings ORDER BY app, message')->fetchAll(PDO::FETCH_ASSOC) : [];
+    }
+
+    public function defaultDepth(): int
+    {
+        $value = $this->hasSettings ? $this->db->query('SELECT default_depth FROM settings')->fetchColumn() : false;
+
+        return $value === false ? -1 : (int) $value;
     }
 
     public function uniqueAppForMethod(int $id): ?string
@@ -308,7 +330,7 @@ final class GraphReader
             [$src, $dst] = [$edge['src'], $edge['dst']];
 
             if (isset($incoming[$key], $fromEntry[$src], $toTarget[$dst]) && $src !== $target && $src !== $dst
-                && $fromEntry[$src] + 1 + $toTarget[$dst] <= $depth) {
+                && ($depth === -1 || $fromEntry[$src] + 1 + $toTarget[$dst] <= $depth)) {
                 $highlighted[] = $offset;
             }
             ++$offset;
@@ -332,7 +354,7 @@ final class GraphReader
         while (!$queue->isEmpty()) {
             $id = $queue->dequeue();
 
-            if ($id === $target || $seen[$id] >= $depth) {
+            if ($id === $target || ($depth !== -1 && $seen[$id] >= $depth)) {
                 continue;
             }
             foreach ($next[$id] ?? [] as $dst => $_) {
@@ -391,7 +413,7 @@ final class GraphReader
             return [$seen, $next, false, $edges];
         }
 
-        for ($level = 0; $frontier !== [] && $level <= $depth; ++$level) {
+        for ($level = 0; $frontier !== []; ++$level) {
             $following = [];
             foreach (array_chunk($frontier, self::BATCH) as $batch) {
                 foreach ($this->incident($batch, $reverse, $app ?? $this->app) as $edge) {
@@ -447,17 +469,22 @@ final class GraphReader
         $allowed = $this->allowed('next');
         $adjacency = "JOIN methods next ON next.id = e.$to JOIN methods current ON current.id = e.$from";
         $connected = "e.$from IN ($marks) AND $allowed AND (next.vendor = 0 OR current.vendor = 0)";
+        $busCalls = $this->hasBusCalls ? "UNION ALL
+             SELECT e.src, e.dst, e.file, e.line, 'static', 0, 'call', NULL, NULL, NULL
+             FROM bus_calls e $adjacency WHERE e.app IN ('', :app) AND $connected" : '';
+        $transport = $this->hasTransport ? 'e.transport' : 'NULL';
         $stmt = $this->db->prepare(
             "SELECT e.src AS src, e.dst AS dst, e.file AS file, e.line AS line, e.evidence, e.hits,
-                    'call' AS kind, NULL AS route, NULL AS queue
+                    'call' AS kind, NULL AS route, NULL AS queue, NULL AS transport
              FROM calls e $adjacency
              WHERE $connected AND (e.evidence <> 'static' OR NOT EXISTS (
                SELECT 1 FROM excluded x WHERE x.app IN ('', :app) AND x.src = e.src AND x.dst = e.dst
                AND x.file = e.file AND x.line = e.line
              ))
              UNION ALL
-             SELECT e.src, e.dst, e.file, e.line, 'static', 0, 'async', e.route, e.queue
+             SELECT e.src, e.dst, e.file, e.line, 'static', 0, 'async', e.route, e.queue, $transport
              FROM async e $adjacency WHERE e.app IN ('', :app) AND $connected
+             $busCalls
              ORDER BY src, dst, line, file, route",
         );
         $stmt->execute($params);
@@ -532,6 +559,7 @@ final class GraphReader
                 kind: $row['kind'],
                 route: $row['route'],
                 queue: $row['queue'],
+                transport: $row['transport'] ?? null,
             );
         }
 

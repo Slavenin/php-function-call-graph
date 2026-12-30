@@ -19,13 +19,16 @@ final class SqliteWriter
 {
     public const BUSY = 75;
     private const APPLICATION_ID = 0x50434731;
-    private const SCHEMA_VERSION = 4;
+    private const SCHEMA_VERSION = 7;
     private const TABLES = [
         'methods' => 'CREATE TABLE methods(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, file TEXT NOT NULL, line INTEGER NOT NULL, vendor INTEGER NOT NULL, infra INTEGER NOT NULL)',
         'calls' => 'CREATE TABLE calls(src INTEGER NOT NULL REFERENCES methods(id), dst INTEGER NOT NULL REFERENCES methods(id), file TEXT NOT NULL, line INTEGER NOT NULL, evidence TEXT NOT NULL, hits INTEGER NOT NULL)',
         'call_groups' => 'CREATE TABLE call_groups(src INTEGER PRIMARY KEY REFERENCES methods(id), digest TEXT NOT NULL)',
-        'async' => 'CREATE TABLE async(app TEXT NOT NULL, src INTEGER NOT NULL REFERENCES methods(id), dst INTEGER NOT NULL REFERENCES methods(id), file TEXT NOT NULL, line INTEGER NOT NULL, route TEXT, queue TEXT)',
+        'async' => 'CREATE TABLE async(app TEXT NOT NULL, src INTEGER NOT NULL REFERENCES methods(id), dst INTEGER NOT NULL REFERENCES methods(id), file TEXT NOT NULL, line INTEGER NOT NULL, route TEXT, queue TEXT, transport TEXT)',
+        'bus_calls' => 'CREATE TABLE bus_calls(app TEXT NOT NULL, src INTEGER NOT NULL REFERENCES methods(id), dst INTEGER NOT NULL REFERENCES methods(id), file TEXT NOT NULL, line INTEGER NOT NULL, PRIMARY KEY(app, src, dst, file, line)) WITHOUT ROWID',
         'apps' => 'CREATE TABLE apps(app TEXT PRIMARY KEY) WITHOUT ROWID',
+        'settings' => 'CREATE TABLE settings(default_depth INTEGER NOT NULL CHECK(default_depth >= -1))',
+        'app_warnings' => 'CREATE TABLE app_warnings(app TEXT NOT NULL, message TEXT NOT NULL, PRIMARY KEY(app, message)) WITHOUT ROWID',
         'entries' => 'CREATE TABLE entries(app TEXT NOT NULL, method INTEGER NOT NULL REFERENCES methods(id), kind TEXT NOT NULL, label TEXT NOT NULL, PRIMARY KEY(app, method, kind, label)) WITHOUT ROWID',
         'excluded' => 'CREATE TABLE excluded(app TEXT NOT NULL, src INTEGER NOT NULL REFERENCES methods(id), dst INTEGER NOT NULL REFERENCES methods(id), file TEXT NOT NULL, line INTEGER NOT NULL, PRIMARY KEY(app, src, dst, file, line)) WITHOUT ROWID',
         'unavailable' => 'CREATE TABLE unavailable(app TEXT NOT NULL, method INTEGER NOT NULL REFERENCES methods(id), PRIMARY KEY(app, method)) WITHOUT ROWID',
@@ -38,6 +41,7 @@ final class SqliteWriter
         'incoming' => 'CREATE INDEX incoming ON calls(dst, src)',
         'async_out' => 'CREATE INDEX async_out ON async(app, src)',
         'async_in' => 'CREATE INDEX async_in ON async(app, dst)',
+        'bus_calls_in' => 'CREATE INDEX bus_calls_in ON bus_calls(app, dst)',
     ];
 
     private ?string $lockedFile = null;
@@ -115,6 +119,7 @@ final class SqliteWriter
         string $projectRoot,
         array $apps,
         ?callable $beforePublish = null,
+        int $defaultDepth = -1,
     ): int {
         $file = self::outputPath($file);
         $writer = $this->lockedFile === null ? self::acquire($file) : $this;
@@ -140,7 +145,7 @@ final class SqliteWriter
             }
 
             $db->beginTransaction();
-            $edgeCount = $this->populate($db, $graph, $index, $vendors, $projectRoot, $apps, $incremental);
+            $edgeCount = $this->populate($db, $graph, $index, $vendors, $projectRoot, $apps, $incremental, $defaultDepth);
             $db->commit();
             $db = null;
 
@@ -188,7 +193,7 @@ final class SqliteWriter
             try {
                 $db = self::openDatabase($temporary);
 
-                if ($this->isReusable($db)) {
+                if ($this->prepareIncremental($db)) {
                     return $db;
                 }
             } catch (PDOException) {
@@ -205,10 +210,12 @@ final class SqliteWriter
         return null;
     }
 
-    private function isReusable(PDO $db): bool
+    private function prepareIncremental(PDO $db): bool
     {
+        $version = (int) $db->query('PRAGMA user_version')->fetchColumn();
+
         if ((int) $db->query('PRAGMA application_id')->fetchColumn() !== self::APPLICATION_ID
-            || (int) $db->query('PRAGMA user_version')->fetchColumn() !== self::SCHEMA_VERSION
+            || !in_array($version, [4, 5, 6, self::SCHEMA_VERSION], true)
             || $db->query('PRAGMA journal_mode')->fetchColumn() !== 'delete') {
             return false;
         }
@@ -222,8 +229,37 @@ final class SqliteWriter
             $expected['index:' . $name] = $sql;
         }
 
-        return array_diff_assoc($expected, $schema) === [] && array_diff_key($schema, $expected) === []
-            && $db->query('PRAGMA quick_check(1)')->fetchColumn() === 'ok';
+        if ($version === 4) {
+            unset($expected['table:bus_calls'], $expected['index:bus_calls_in']);
+        }
+
+        if ($version < 6) {
+            unset($expected['table:app_warnings']);
+            $expected['table:async'] = str_replace(', transport TEXT', '', $expected['table:async']);
+        }
+
+        if ($version < 7) {
+            unset($expected['table:settings']);
+        }
+
+        if (array_diff_assoc($expected, $schema) !== [] || array_diff_key($schema, $expected) !== []
+            || $db->query('PRAGMA quick_check(1)')->fetchColumn() !== 'ok') {
+            return false;
+        }
+
+        if ($version === 4) {
+            $db->exec(self::TABLES['bus_calls'] . ';' . self::INDEXES['bus_calls_in']);
+        }
+
+        if ($version < 6) {
+            $db->exec('ALTER TABLE async ADD COLUMN transport TEXT; ' . self::TABLES['app_warnings']);
+        }
+
+        if ($version < 7) {
+            $db->exec(self::TABLES['settings'] . '; PRAGMA user_version = ' . self::SCHEMA_VERSION);
+        }
+
+        return true;
     }
 
     private static function checkSidecars(string $file): void
@@ -257,14 +293,16 @@ final class SqliteWriter
     }
 
     /** @param array<string, array{string, CompiledContainer}> $apps */
-    private function populate(PDO $db, ?CallGraph $graph, ProjectIndex $index, ComposerVendors $vendors, string $projectRoot, array $apps, bool $incremental): int
+    private function populate(PDO $db, ?CallGraph $graph, ProjectIndex $index, ComposerVendors $vendors, string $projectRoot, array $apps, bool $incremental, int $defaultDepth): int
     {
         if ($incremental) {
-            $db->exec('DELETE FROM async; DELETE FROM excluded; DELETE FROM entries; DELETE FROM apps; DELETE FROM diff_implements; DELETE FROM changed_methods; DELETE FROM branch_diff');
+            $db->exec('DELETE FROM async; DELETE FROM bus_calls; DELETE FROM excluded; DELETE FROM entries; DELETE FROM app_warnings; DELETE FROM apps; DELETE FROM diff_implements; DELETE FROM changed_methods; DELETE FROM branch_diff');
+            $db->exec('DELETE FROM settings');
         } else {
             $db->exec(implode(';', self::TABLES));
             $db->exec('PRAGMA application_id = ' . self::APPLICATION_ID . '; PRAGMA user_version = ' . self::SCHEMA_VERSION);
         }
+        $db->prepare('INSERT INTO settings (default_depth) VALUES (?)')->execute([$defaultDepth]);
 
         $projectPrefix = rtrim($projectRoot, '/') . '/';
         $relative = static fn (string $path): string => str_starts_with($path, $projectPrefix) ? substr($path, strlen($projectPrefix)) : $path;
@@ -300,7 +338,7 @@ final class SqliteWriter
         $previousGroups = $incremental ? $db->query('SELECT src, digest FROM call_groups')->fetchAll(PDO::FETCH_KEY_PAIR) : [];
         $putGroup = $db->prepare('INSERT OR REPLACE INTO call_groups VALUES (?, ?)');
         $deleteGroup = $incremental ? $db->prepare('DELETE FROM call_groups WHERE src = ?') : null;
-        $insertAsync = $db->prepare('INSERT INTO async VALUES (?, ?, ?, ?, ?, ?, ?)');
+        $insertAsync = $db->prepare('INSERT INTO async VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
         $globalAsync = [];
         $edgeCount = 0;
         foreach ($graph?->out ?? $nodes as $caller => $outgoing) {
@@ -320,7 +358,7 @@ final class SqliteWriter
                     $location = [$ids[$edge->from], $ids[$edge->to], $relative($edge->file), $edge->line];
 
                     if ($edge->kind === 'async') {
-                        $insertAsync->execute(['', ...$location, $edge->route, $edge->queue]);
+                        $insertAsync->execute(['', ...$location, $edge->route, $edge->queue, $edge->transport]);
                         $globalAsync[GraphEdge::callSiteKey($edge->from, $edge->to, $edge->file, $edge->line)] = true;
                     } else {
                         $calls[] = [...$location, $edge->evidence, $edge->hits];
@@ -362,7 +400,13 @@ final class SqliteWriter
         }
 
         $insertApp = $db->prepare('INSERT INTO apps VALUES (?)');
+        $insertWarning = $db->prepare('INSERT INTO app_warnings VALUES (?, ?)');
         $insertEntry = $db->prepare('INSERT OR IGNORE INTO entries VALUES (?, ?, ?, ?)');
+        $insertBusCall = $db->prepare(<<<'SQL'
+            INSERT OR IGNORE INTO bus_calls
+            SELECT :app, :src, :dst, :file, :line
+            WHERE NOT EXISTS (SELECT 1 FROM calls WHERE src = :src AND dst = :dst AND file = :file AND line = :line)
+            SQL);
         $exclude = $db->prepare(<<<'SQL'
             INSERT OR IGNORE INTO excluded
             SELECT ?, src, dst, file, line FROM calls
@@ -392,8 +436,13 @@ final class SqliteWriter
         }
 
         foreach ($apps as $app => [$xmlFile, $container]) {
-            $insertApp->execute([$app]);
-            $scope = $vendors->scope($xmlFile, useOverride: false);
+            if ($app !== '') {
+                $insertApp->execute([$app]);
+            }
+            foreach ($container->warnings($index) as $warning) {
+                $insertWarning->execute([$app, $warning]);
+            }
+            $scope = $app === '' ? null : $vendors->scope($xmlFile, useOverride: false);
 
             if ($scope !== null && $vendors->hasAutoloadMap($scope)) {
                 foreach ($autoloaded as $class) {
@@ -422,7 +471,7 @@ final class SqliteWriter
             }
 
             $async = [];
-            foreach ($container->asyncEdges($index) as $edge) {
+            foreach ($container->edges($index) as $edge) {
                 $location = [$ids[$edge->from], $ids[$edge->to], $relative($edge->file), $edge->line];
                 $site = GraphEdge::callSiteKey($edge->from, $edge->to, $edge->file, $edge->line);
 
@@ -430,8 +479,13 @@ final class SqliteWriter
                     continue;
                 }
 
+                if ($edge->kind === 'call') {
+                    $insertBusCall->execute(array_combine(['app', 'src', 'dst', 'file', 'line'], [$app, ...$location]));
+                    continue;
+                }
+
                 $async[$edge->key()] = true;
-                $insertAsync->execute([$app, ...$location, $edge->route, $edge->queue]);
+                $insertAsync->execute([$app, ...$location, $edge->route, $edge->queue, $edge->transport]);
                 $exclude->execute([$app, ...$location]);
             }
 
@@ -471,7 +525,7 @@ final class SqliteWriter
                 $deleteMethod->execute([$id]);
             }
         } else {
-            $db->exec(self::INDEXES['async_out'] . ';' . self::INDEXES['async_in']);
+            $db->exec(implode(';', [self::INDEXES['async_out'], self::INDEXES['async_in'], self::INDEXES['bus_calls_in']]));
         }
 
         return $edgeCount;

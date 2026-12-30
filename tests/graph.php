@@ -105,16 +105,18 @@ try {
     $compiled = static fn (int $line, string $queue): GraphEdge => new GraphEdge(
         'Example::dispatch', 'Example::handle', 'automatic', $path, $line, kind: 'async', route: 'automatic', queue: $queue,
     );
+    $bus = static fn (int $line): GraphEdge => new GraphEdge('Example::dispatch', 'Example::handle', '__invoke', $path, $line);
     $merged = $builder->build(
         $index, $rawTraces, $routes, $remoteRoot, $root,
-        compiledAsyncEdges: [$compiled(5, 'overridden'), $compiled(6, 'preserved')],
+        compiledAsyncEdges: [$compiled(5, 'overridden'), $compiled(6, 'preserved'), $bus(5), $bus(6), $bus(12), $bus(15), $bus(15)],
     );
     $mergedSlice = GraphSlice::around($merged, 'Example::dispatch', 1, false);
     $combined = json_decode($json->render($mergedSlice), true, 512, JSON_THROW_ON_ERROR)['edges'];
     $byQueue = array_column(array_filter($combined, static fn (array $edge): bool => $edge['kind'] === 'async'), 'route', 'queue');
     expect($byQueue === ['configured.a' => 'manual', 'configured.b' => 'manual', 'preserved' => 'automatic'], 'Manual routes override the matching call site and queues stay distinct.');
     $direct = array_filter($combined, static fn (array $edge): bool => $edge['kind'] === 'call' && $edge['to'] === 'Example::handle');
-    expect(array_values(array_column($direct, 'evidence', 'line')) === ['confirmed', 'static'], 'Async transitions preserve the observed direct call and replace only the matched static guess.');
+    expect(array_column($direct, 'evidence', 'line') === [5 => 'confirmed', 12 => 'static', 15 => 'static'] && count($direct) === 3,
+        'Bus calls retain trace evidence, avoid duplicate call sites and respect async transitions.');
     expect(str_contains((new DotRenderer())->render($mergedSlice), 'queue: configured.a'), 'DOT shows the physical queue separately from the route.');
 
     $withoutArchive = clone $index;

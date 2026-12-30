@@ -70,6 +70,27 @@ try {
     expect($data['target'] === $from && count($data['nodes']) === 2, 'Local depth and relative paths should apply.');
     expect($data['edges'][0]['evidence'] === 'static', 'An empty local trace list should clear the inherited list.');
 
+    [$status, $output] = $run(['--config=' . $yaml, '--depth=0', '-odepth-zero.json', '--no-include-vendor']);
+    expect($status === 0 && count($graph($root . '/depth-zero.json')['nodes']) === 1,
+        'An explicit zero depth overrides YAML: ' . $output);
+    file_put_contents($settings . '/sample.local.yaml', "depth: -1\ntrace: []\nvendor_dir: missing\n");
+    [$status, $output] = $run(['--config=' . $yaml, '--no-include-vendor']);
+    expect($status === 0 && count($graph($settings . '/graph.json')['nodes']) === 3,
+        'Unlimited local depth overrides a finite shared depth: ' . $output);
+
+    foreach (['-2', '1.5', 'many'] as $invalidDepth) {
+        [$status, $output] = $run(['--config=' . $yaml, '--depth=' . $invalidDepth]);
+        expect($status === 2 && str_contains($output, '--depth requires an integer'), 'Invalid CLI depth should fail: ' . $output);
+    }
+
+    [$status, $output] = $run(['--config=' . $yaml, '--format=sqlite', '--out=settings/depth.sqlite', '--no-include-vendor']);
+    $reader = new \PhpCallGraph\Web\GraphReader($settings . '/depth.sqlite');
+    expect($status === 0 && $reader->defaultDepth() === -1, 'SQLite should publish the local depth: ' . $output);
+    [$status, $output] = $run(['--config=' . $yaml, '--format=sqlite', '--out=settings/depth.sqlite', '--depth=40', '--no-include-vendor']);
+    expect($status === 0 && (new \PhpCallGraph\Web\GraphReader($settings . '/depth.sqlite'))->defaultDepth() === 40,
+        'The next SQLite publication should apply the CLI depth: ' . $output);
+    expect($reader->defaultDepth() === -1, 'An open reader retains the previous depth until it reopens the index.');
+
     [$status, $output] = $run(['--config=' . $yaml, $to, '-d2', '-ooverride.json', '-fjson', '--trace=observed.pcg', '--no-include-vendor']);
     expect($status === 0, 'CLI options and target should override YAML: ' . $output);
     $data = $graph($root . '/override.json');
@@ -97,6 +118,7 @@ try {
     [$status, $output] = $run(['--project=' . $project]);
     expect($status === 0 && $graph($project . '/local.json')['target'] === $from,
         'The ignored local file also works without a shared config: ' . $output);
+    expect(count($graph($project . '/local.json')['nodes']) === 3, 'A config without a depth defaults to unlimited.');
     [$status, $output] = $run(['--config=' . $auto]);
     expect($status === 2 && str_contains($output, 'Cannot read config file'), 'An explicit missing config must not fall back to local settings.');
     unlink($local);
@@ -123,6 +145,19 @@ try {
     expect($status === 0, 'CLI workers must override YAML: ' . $output);
     [$status, $output] = $run(['--project=' . $project, '--workers=0', $from]);
     expect($status === 2 && str_contains($output, 'integer from 1 to 16'), 'CLI workers must stay within the supported range.');
+
+    $ruleConfig = ['format' => 'sqlite', 'cache' => false, 'progress' => false, 'out' => 'transitions.sqlite',
+        'app_rules' => ['' => ['transitions' => [['from' => $from, 'to' => $to, 'route' => 'default']]]]];
+    file_put_contents($auto, Yaml::dump($ruleConfig, 6));
+    $ruleConfig['app_rules']['']['transitions'][0]['route'] = 'override';
+    file_put_contents($local, Yaml::dump(['app_rules' => $ruleConfig['app_rules']], 6));
+    [$status, $output] = $run(['--project=' . $project]);
+    $db = new PDO('sqlite:' . $project . '/transitions.sqlite');
+    expect($status === 0 && $db->query('SELECT app, route FROM async')->fetchAll(PDO::FETCH_NUM) === [['', 'override']],
+        'A local overlay replaces the transition list in a project without Symfony: ' . $output);
+    expect($db->query('SELECT COUNT(*) FROM apps')->fetchColumn() === 0, 'Common transitions do not create an app.');
+    $db = null;
+    unlink($local);
 
     $script = <<<'PHP'
         <?php

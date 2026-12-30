@@ -20,10 +20,17 @@ let searchController;
 let graphController;
 let searchRevision = 0;
 let graphRevision = 0;
+let graphView = null;
 let panel = null;
 let diffMode = false;
 let component = 0;
 let diffMethod = null;
+let warnings = [];
+let warningScope;
+
+$("warnings-toggle").onclick = () => $("warnings-dialog").showModal();
+
+window.pcgInitialGraphView = graphDocument => graphDocument === frame.contentDocument ? graphView : null;
 
 window.pcgInitLock = (locked, send) => {
   const lock = $("lock-toggle");
@@ -40,6 +47,7 @@ window.pcgInitLock = (locked, send) => {
   };
   render();
   lock.hidden = false;
+  frame.contentDocument?.dispatchEvent(new Event("pcg-ide-ready"));
 };
 
 async function request(action, args = {}, signal) {
@@ -72,7 +80,25 @@ function showError(message) {
 }
 
 function updateScopeHint() {
-  $("app-hint").hidden = diffMode || $("app").options.length === 1 || $("app").value !== "";
+  const app = $("app").value;
+  $("app-hint").hidden = diffMode || $("app").options.length === 1 || app !== "";
+  if (app !== warningScope) {
+    warningScope = app;
+    renderWarnings(app, warnings);
+  }
+}
+
+function renderWarnings(app, warnings) {
+  const visible = warnings.filter(warning => !app || !warning.app || warning.app === app);
+  const toggle = $("warnings-toggle");
+  toggle.hidden = !visible.length;
+  toggle.textContent = "Проверьте XML (" + visible.length + ")";
+  $("warnings-list").replaceChildren(...visible.map(warning => {
+    const item = document.createElement("li");
+    item.textContent = (warning.app ? warning.app + " · " : "") + warning.message;
+    return item;
+  }));
+  if (!visible.length && $("warnings-dialog").open) $("warnings-dialog").close();
 }
 
 function setLoading(region, loader, active) {
@@ -90,6 +116,7 @@ function cancelSearch() {
 
 function clearGraph() {
   ++graphRevision;
+  graphView = null;
   graphController?.abort();
   frame.onload = null;
   detailsToggle.disabled = true;
@@ -230,6 +257,21 @@ function showDiff(info, truncated) {
   }
 }
 
+function readGraphView(hash) {
+  const raw = new URLSearchParams(hash.slice(1)).get("view");
+  if (!raw) return null;
+  try {
+    const { v, settings } = JSON.parse(raw);
+    return v === 1 && settings && typeof settings === "object" && !Array.isArray(settings) ? settings : null;
+  } catch {
+    return null;
+  }
+}
+
+function graphViewFragment(view) {
+  return view ? "#" + new URLSearchParams({ view: JSON.stringify({ v: 1, settings: view }) }) : "";
+}
+
 function remember(depth = $("depth").value, selectedScope = scope()) {
   const share = new URLSearchParams({ ...selectedScope, depth });
   if (diffMode) {
@@ -240,10 +282,11 @@ function remember(depth = $("depth").value, selectedScope = scope()) {
   } else {
     share.set("target", target.name);
   }
-  history.replaceState(null, "", "?" + share);
+  const address = "?" + share + graphViewFragment(graphView);
+  if (address !== location.search + location.hash) history.replaceState(null, "", address);
 }
 
-async function showGraph({ suggestCurrent = false } = {}) {
+async function showGraph({ suggestCurrent = false, initialView = null } = {}) {
   clearGraph();
   status();
   if (!diffMode && target === null) return;
@@ -259,6 +302,7 @@ async function showGraph({ suggestCurrent = false } = {}) {
   const current = graphRevision;
   const depth = $("depth").value;
   const selectedScope = scope();
+  graphView = initialView;
   remember(depth, selectedScope);
   graphController = new AbortController();
   const { signal } = graphController;
@@ -300,6 +344,13 @@ async function showGraph({ suggestCurrent = false } = {}) {
         return;
       }
       const graphDocument = frame.contentDocument;
+      const readView = () => {
+        if (graphRevision !== current || frame.contentDocument !== graphDocument) return;
+        graphView = frame.contentWindow.readGraphView?.() ?? null;
+        const fragment = graphViewFragment(graphView);
+        if (fragment !== location.hash) history.replaceState(null, "", location.search + fragment);
+      };
+      graphDocument.addEventListener("graph-view", readView);
       $("graph-count").replaceChildren(graphDocument.getElementById("counter"));
       $("graph-find").replaceChildren(graphDocument.getElementById("graphFind"));
       const innerToggle = graphDocument.getElementById("panelToggle");
@@ -313,8 +364,11 @@ async function showGraph({ suggestCurrent = false } = {}) {
       if (innerToggle.getAttribute("aria-expanded") === "true") showPanel("details", false);
       showEntries(overview.entries);
       if (overview.diff) showDiff(overview.diff, overview.truncated);
+      readView();
       if (document.activeElement === document.body) frame.focus({ preventScroll: true });
-      status(overview.truncated ? "Граф ограничен глубиной или числом связей." : "");
+      status(overview.truncated
+        ? (Number(depth) === -1 ? "Достигнут предел размера графа." : "Граф ограничен глубиной или размером среза.")
+        : "");
       remember(depth, selectedScope);
     };
     frame.srcdoc = html;
@@ -327,7 +381,7 @@ async function showGraph({ suggestCurrent = false } = {}) {
   }
 }
 
-function selectMethod(method) {
+function selectMethod(method, initialView = null) {
   cancelSearch();
   setDiffMode(false);
   showPanel(null);
@@ -335,10 +389,10 @@ function selectMethod(method) {
   focusedMethod = method.name;
   field.value = short(method.name);
   field.title = method.name;
-  showGraph();
+  showGraph({ initialView });
 }
 
-function search(q, selectExact = false, suggestApp = false) {
+function search(q, selectExact = false, suggestApp = false, initialView = null) {
   cancelSearch();
   status();
   if (!q) return;
@@ -363,7 +417,7 @@ function search(q, selectExact = false, suggestApp = false) {
           $("app").value = suggestedApp;
           updateScopeHint();
         }
-        selectMethod(method);
+        selectMethod(method, initialView);
         return;
       }
       for (const method of methods) {
@@ -400,6 +454,7 @@ diffToggle.addEventListener("click", () => {
     url.searchParams.delete("mode");
     url.searchParams.delete("component");
     url.searchParams.delete("diffMethod");
+    url.hash = "";
     history.replaceState(null, "", url);
     showPanel("search");
     if (focusedMethod) search(focusedMethod, true);
@@ -457,6 +512,7 @@ $("depth").addEventListener("change", () => {
 
 async function init() {
   const link = new URLSearchParams(location.search);
+  const initialView = readGraphView(location.hash);
   const q = link.get("target");
   focusedMethod = q;
   field.value = q ?? "";
@@ -464,7 +520,9 @@ async function init() {
   if (!q && !diffMode) showPanel("search");
   try {
     const response = await request("apps");
-    const { apps } = await response.json();
+    const { apps, warnings: appWarnings, defaultDepth } = await response.json();
+    warnings = appWarnings ?? [];
+    warningScope = undefined;
     for (const app of apps) $("app").add(new Option(app, app));
     $("app-scope").hidden = apps.length === 0;
     const app = link.get("app");
@@ -472,15 +530,15 @@ async function init() {
     $("app").value = app ?? apps[0] ?? "";
     updateScopeHint();
     $("vendor").checked = link.get("vendor") === "1";
-    if (link.has("depth")) $("depth").value = link.get("depth");
+    $("depth").value = link.get("depth") ?? defaultDepth ?? -1;
     // The PhpStorm plugin sends an empty app and omits the explorer's filters.
     const suggestApp = app === "" && !link.has("vendor") && !link.has("depth");
     if (diffMode) {
       diffMethod = link.get("diffMethod") ?? (link.has("component") ? null : focusedMethod);
       const requestedComponent = Number(link.get("component"));
       if (Number.isInteger(requestedComponent) && requestedComponent >= 0 && requestedComponent <= 2000) component = requestedComponent;
-      showGraph({ suggestCurrent: !link.has("diffMethod") });
-    } else if (q) search(q, true, suggestApp);
+      showGraph({ suggestCurrent: !link.has("diffMethod"), initialView });
+    } else if (q) search(q, true, suggestApp, initialView);
   } catch (error) {
     showError(error.message);
   } finally {

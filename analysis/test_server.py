@@ -61,6 +61,8 @@ class ServerTest(unittest.TestCase):
         self.assertEqual((status, diff["found"], diff["diff"]["status"]), (200, False, "old-index"))
         query = "/query?action=overview&depth=8&target=1"
         self.assertEqual(self.get(query)[1]["target"], "Project\\Example::run")
+        for depth in (-1, 33, 9223372036854775807):
+            self.assertEqual(self.get(f"/query?action=overview&depth={depth}&target=1")[0], 200)
         first = self.snapshot.current
         self.assertEqual(self.get(query)[0], 200)
         self.assertIs(self.snapshot.current, first)
@@ -82,7 +84,9 @@ class ServerTest(unittest.TestCase):
 
     def test_validates_query_before_loading_index(self):
         for path in [
-            "/query?action=overview&depth=33&target=1",
+            "/query?action=overview&depth=-2&target=1",
+            "/query?action=overview&depth=9223372036854775808&target=1",
+            "/query?action=overview&depth=-1&target=-1",
             "/query?action=path&depth=8&target=1",
             "/query?action=overview&depth=8&target=1&target=2",
             "/query?action=overview&depth=8&target=9223372036854775808",

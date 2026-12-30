@@ -17,7 +17,7 @@ final class ProjectIndex
     /** @var array<string, string> */
     public array $services = [];
 
-    /** @var array<string, string|list<array>|null> */
+    /** @var array<string, string|array{version: int, classes: list<array>}|list<array>|null> */
     public array $proxyFacts = [];
 
     /** @var array<string, array{array<string, ClassInfo>, array<string, string>}> */
@@ -142,6 +142,36 @@ final class ProjectIndex
         return $this->resolveImplementorMethods($className, $method);
     }
 
+    /** @return list<string> */
+    public function inheritedThisTargets(MethodInfo $caller, MethodInfo $callee, ThisCallSites $source): array
+    {
+        $targets = [$callee->id];
+        $class = $caller->className;
+
+        if ($class === null || ($this->classes[$callee->className]->abstractContract ?? true)
+            || $this->resolveDirectMethod($class, $callee->name) !== $callee->id) {
+            return $targets;
+        }
+
+        foreach ($this->implementingClasses($class) as $child => $_) {
+            $target = $this->resolveDirectMethod($child, $callee->name);
+
+            if ($target === null || in_array($target, $targets, true)) {
+                continue;
+            }
+
+            if (!$source->canOverride($callee)) {
+                break;
+            }
+
+            if ($this->resolveDirectMethod($child, $caller->name) === $caller->id || $source->isPrivate($caller)) {
+                $targets[] = $target;
+            }
+        }
+
+        return $targets;
+    }
+
     /**
      * @param list<MethodInfo> $contracts
      * @return array<string, array<string, true>>
@@ -206,8 +236,8 @@ final class ProjectIndex
         return $implementations;
     }
 
-    /** @return list<string> */
-    private function resolveImplementorMethods(string $interfaceOrParent, string $method): array
+    /** @return array<string, true> */
+    private function implementingClasses(string $interfaceOrParent): array
     {
         if ($this->implementors === null) {
             $this->implementors = [];
@@ -224,8 +254,14 @@ final class ProjectIndex
             }
         }
 
+        return $this->implementors[$interfaceOrParent] ?? [];
+    }
+
+    /** @return list<string> */
+    private function resolveImplementorMethods(string $interfaceOrParent, string $method): array
+    {
         $resolved = [];
-        foreach ($this->implementors[$interfaceOrParent] ?? [] as $class => $_) {
+        foreach ($this->implementingClasses($interfaceOrParent) as $class => $_) {
             $id = $this->resolveDirectMethod($class, $method);
             if ($id !== null) {
                 $resolved[$id] = true;

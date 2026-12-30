@@ -17,16 +17,19 @@ use PhpParser\ParserFactory;
 
 final class ProxyCallSites
 {
+    private const VERSION = 4;
+
     /**
      * @param array<string, list<array<int|string, string>>> $definitions
-     * @return list<array{string, int, string, string, ?string}>|null
+     * @return list<array{string, int, string, string, array{type: string, exact: bool}|null, string|true|null, array{type: string, name: string}|null}>|null
      */
     public static function read(ProjectIndex $index, string $file, array $definitions, int &$ambiguous): ?array
     {
         $stored = $index->proxyFacts[$file] ?? null;
         $facts = is_string($stored) ? json_decode($stored, true) : $stored;
 
-        if ($facts === null && (!array_key_exists($file, $index->proxyFacts) || $stored !== null)) {
+        if (($facts === null && (!array_key_exists($file, $index->proxyFacts) || $stored !== null))
+            || (is_array($facts) && ($facts['version'] ?? null) !== self::VERSION && self::needsRefresh($facts, $definitions))) {
             $facts = self::load($index, $file);
         }
 
@@ -34,9 +37,8 @@ final class ProxyCallSites
             return null;
         }
         $index->proxyFacts[$file] = $facts;
-
         $sites = [];
-        foreach ($facts as [$name, $parameters, $properties, $calls]) {
+        foreach ($facts['classes'] ?? $facts as [$name, $parameters, $properties, $calls]) {
             if (!isset($definitions[$name])) {
                 continue;
             }
@@ -55,7 +57,8 @@ final class ProxyCallSites
                 }
             }
 
-            foreach ($calls as [$caller, $line, $identifier, $property, $message, $conflict]) {
+            foreach ($calls as $call) {
+                [$caller, $line, $identifier, $property, $message, $conflict] = $call;
                 [$parameter, $promoted] = $properties[$property];
 
                 if (!isset($bindings[$parameter]) || ($promoted && isset($bindings[$property]))) {
@@ -67,7 +70,7 @@ final class ProxyCallSites
                     continue;
                 }
 
-                $sites[] = [$caller, $line, $identifier, $bindings[$parameter], $message];
+                $sites[] = [$caller, $line, $identifier, $bindings[$parameter], $message, $call[6] ?? null, $call[7] ?? null];
             }
         }
 
@@ -77,12 +80,29 @@ final class ProxyCallSites
     /** @param list<array> $facts */
     public static function compact(array $facts): string|array
     {
-        $encoded = json_encode($facts);
+        $payload = ['version' => self::VERSION, 'classes' => $facts];
+        $encoded = json_encode($payload);
 
-        return $encoded === false ? $facts : $encoded;
+        return $encoded === false ? $payload : $encoded;
     }
 
-    /** @return list<array>|null */
+    private static function needsRefresh(array $facts, array $definitions): bool
+    {
+        foreach ($facts['classes'] ?? $facts as [$class, , , $calls]) {
+            if (!isset($definitions[$class])) {
+                continue;
+            }
+            foreach ($calls as [, , $identifier]) {
+                if (in_array(strtolower($identifier), ['dispatch', 'publish'], true)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /** @return array{version: int, classes: list<array>}|null */
     private static function load(ProjectIndex $index, string $file): ?array
     {
         $index->proxyFacts[$file] = null;
@@ -109,16 +129,16 @@ final class ProxyCallSites
                 $facts[] = $record;
             }
         }
-        $stored = self::compact($facts);
+        $stored = $index->proxyFacts[$file] = self::compact($facts);
 
         if (is_string($stored)) {
             $index->fileCache?->putProxyFacts($file, sha1($source), $stored);
         }
 
-        return $facts;
+        return ['version' => self::VERSION, 'classes' => $facts];
     }
 
-    /** @return array{string, array<int, string>, array<string, array{string, bool}>, list<array{string, int, string, string, ?string, bool}>}|null */
+    /** @return array{string, array<int, string>, array<string, array{string, bool}>, list<array>}|null */
     public static function inspect(Stmt\Class_ $class, string $name, NodeFinder $finder): ?array
     {
         $constructor = $class->getMethod('__construct');
@@ -131,6 +151,7 @@ final class ProxyCallSites
         $sites = [];
         foreach ($properties === [] ? [] : $class->getMethods() as $method) {
             $countByLocation = [];
+            $localDispatches = null;
             $namedCalls = $finder->find($method->stmts ?? [], static fn (Node $node): bool =>
                 $node instanceof Expr\MethodCall || $node instanceof Expr\NullsafeMethodCall || $node instanceof Expr\StaticCall);
             foreach ($namedCalls as $call) {
@@ -152,9 +173,17 @@ final class ProxyCallSites
                 $identifier = $call->name->toString();
                 $line = $call->getStartLine();
                 $conflict = $countByLocation[$line . ':' . strtolower($identifier)] !== 1;
+                $dispatch = null;
+
+                if (!$conflict && strcasecmp($identifier, 'dispatch') === 0) {
+                    $localDispatches ??= MessengerDispatch::localDispatches($method, $finder);
+                    $dispatch = $localDispatches[spl_object_id($call)] ?? MessengerDispatch::dispatch($call);
+                }
                 $sites[] = [
                     PhpName::methodId($name, $method->name->toString()), $line, $identifier, $property,
-                    $conflict ? null : self::dispatchedMessage($call), $conflict,
+                    $dispatch['message'] ?? null, $conflict,
+                    !$conflict && strcasecmp($identifier, 'publish') === 0 ? self::routingKey($call) : null,
+                    $dispatch['event'] ?? null,
                 ];
             }
         }
@@ -162,33 +191,25 @@ final class ProxyCallSites
         return [$name, $parameters, $properties, $sites];
     }
 
-    private static function dispatchedMessage(Expr\MethodCall $call): ?string
+    /** A literal routing key, the producer default (true), or an unknown value (null). */
+    private static function routingKey(Expr\MethodCall $call): string|true|null
     {
-        if (strcasecmp($call->name->toString(), 'dispatch') !== 0) {
-            return null;
-        }
-        $args = $call->getArgs();
-        $message = $args[0]->value ?? null;
-
-        if (count($args) !== 1 || $args[0]->unpack || !$message instanceof Expr\New_) {
-            return null;
-        }
-
-        if ($message->class instanceof Node\Name && $message->class->toString() === 'Symfony\Component\Messenger\Envelope') {
-            $args = $message->getArgs();
-            $stamps = $args[1]->value ?? null;
-
-            if (count($args) > 2 || !isset($args[0]) || $args[0]->unpack ||
-                ($stamps !== null && (!$stamps instanceof Expr\Array_ || $stamps->items !== []))) {
+        $key = null;
+        foreach ($call->getArgs() as $position => $arg) {
+            if ($arg->unpack) {
                 return null;
             }
-            $message = $args[0]->value;
+
+            if ($arg->name?->toString() === 'routingKey' || ($arg->name === null && $position === 1)) {
+                $key = $arg->value;
+            }
         }
 
-        // shortcut: dynamic messages and explicit stamps need type/stamp evidence at dispatch.
-        return $message instanceof Expr\New_ && $message->class instanceof Node\Name\FullyQualified
-            ? $message->class->toString()
-            : null;
+        return match (true) {
+            $key === null, $key instanceof Expr\ConstFetch && $key->name->toLowerString() === 'null' => true,
+            $key instanceof Node\Scalar\String_ => $key->value,
+            default => null,
+        };
     }
 
     /** @return array{array<int, string>, array<string, array{string, bool}>} */

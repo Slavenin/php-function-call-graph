@@ -23,6 +23,10 @@ final class DotRenderer
             if ($edge->queue !== null) {
                 $label .= ' (queue: ' . $edge->queue . ')';
             }
+
+            if ($edge->transport !== null) {
+                $label .= ' (transport: ' . $edge->transport . ')';
+            }
             if ($edge->hits > 0) {
                 $label .= ' (' . $edge->hits . ')';
             }

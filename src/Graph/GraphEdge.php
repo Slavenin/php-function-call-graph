@@ -19,13 +19,14 @@ final readonly class GraphEdge
         public string $kind = 'call',
         public ?string $route = null,
         public ?string $queue = null,
+        public ?string $transport = null,
     ) {
     }
 
     public function key(): string
     {
         return self::callSiteKey($this->from, $this->to, $this->file, $this->line)
-            . "\0" . $this->kind . "\0" . $this->route . "\0" . $this->queue;
+            . "\0" . $this->kind . "\0" . $this->route . "\0" . $this->queue . "\0" . $this->transport;
     }
 
     public static function callSiteKey(string $from, string $to, string $file, int $line): string

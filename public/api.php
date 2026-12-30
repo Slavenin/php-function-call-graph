@@ -81,7 +81,7 @@ try {
     $reader = $remote ? null : new GraphReader($file, $app, $vendor === 1);
 
     if ($action === 'apps') {
-        json(['apps' => $reader->apps()]);
+        json(['apps' => $reader->apps(), 'warnings' => $reader->warnings(), 'defaultDepth' => $reader->defaultDepth()]);
         return;
     }
 
@@ -104,11 +104,9 @@ try {
 
     $target = $action === 'diff' ? null : number('target');
     $targetName = $target === null ? '' : parameter('targetName');
-    $depth = number('depth', match ($action) {
-        'neighbors' => '1',
-        'overview', 'diff' => '8',
-        default => '20',
-    }, 0, 32);
+    $depth = isset($_GET['depth']) || $action === 'neighbors'
+        ? number('depth', '1', -1)
+        : ($reader ?? new GraphReader($file))->defaultDepth();
 
     $start = $action === 'path' ? number('start') : null;
 

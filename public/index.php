@@ -24,11 +24,18 @@
   <select id="diff-group" aria-label="Группа изменений" hidden></select>
   <select id="diff-component" aria-label="Изменённые методы по классам" hidden></select>
   <div id="graph-count"></div>
+  <button id="warnings-toggle" type="button" aria-controls="warnings-dialog" aria-haspopup="dialog" hidden></button>
   <div id="index-status" hidden>
     <span id="index-message" role="status"></span>
     <button id="index-reload" type="button" hidden>Обновить</button>
   </div>
 </header>
+<dialog id="warnings-dialog" aria-labelledby="warnings-title">
+  <h2 id="warnings-title">Контейнер Symfony может быть устаревшим</h2>
+  <p>Проверьте, что XML собран из текущей версии исходников.</p>
+  <ul id="warnings-list"></ul>
+  <form method="dialog"><button>Закрыть</button></form>
+</dialog>
 <aside id="search-panel" aria-label="Поиск по графу вызовов" hidden>
   <p id="diff-summary" role="status"></p>
   <div id="app-scope" hidden>
@@ -40,7 +47,8 @@
   <label for="target">Целевой метод</label>
   <input id="target" type="search" maxlength="500" autocomplete="off" placeholder="Класс или метод" aria-controls="target-results" disabled>
   <div id="target-results" class="results" aria-live="polite" aria-busy="false"></div>
-  <label for="depth">Глубина <input id="depth" type="number" min="0" max="32" value="8" required></label>
+  <label for="depth">Глубина <input id="depth" type="number" min="-1" value="-1" aria-describedby="depth-hint" required></label>
+  <p id="depth-hint">−1 — без ограничения глубины</p>
   <p id="status" role="status"></p>
   <section id="entries" hidden>
     <h2 id="entry-title">Точки входа</h2>

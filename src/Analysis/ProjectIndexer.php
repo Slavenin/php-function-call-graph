@@ -363,6 +363,7 @@ final class ProjectIndexer
         $vendorScopes = [];
         $deep = $includeVendor && $vendorDepth > 1;
         $shallow = $includeVendor && $vendorDepth === 1 && $vendors->targetScopes() !== [];
+        $thisCalls = new ThisCallSites($parser, new MetadataCache($useCache, $cache->baseDirectory()), $state);
         $composerScopes = [];
 
         if ($useCache && $shallow) {
@@ -386,8 +387,8 @@ final class ProjectIndexer
                 $vendorCache->begin();
 
                 if ($shallow) {
-                    $dispatch = $useCache ? $this->dispatchFingerprint($environment, $index->classes, $index->methods) : null;
-                    $this->indexVendorLeaves($index, $parser, $vendors, $vendorCache, $projectRoot, $files, $jobs, $recordsByFile, $target, $progress, $dispatch, $state, $composerScopes, $resolvedWrites);
+                    $dispatch = $useCache ? $this->dispatchFingerprint($environment, $index->classes, $index->methods, $thisCalls) : null;
+                    $this->indexVendorLeaves($index, $parser, $vendors, $vendorCache, $projectRoot, $files, $jobs, $recordsByFile, $target, $progress, $dispatch, $state, $composerScopes, $thisCalls, $resolvedWrites);
                 } else {
                     $frontier = [];
 
@@ -419,9 +420,9 @@ final class ProjectIndexer
 
         if (!$shallow) {
             $dispatch = $useCache && !$deep
-                ? $this->dispatchFingerprint(serialize([$environment, $vendorScopes]), $index->classes, $index->methods)
+                ? $this->dispatchFingerprint(serialize([$environment, $vendorScopes]), $index->classes, $index->methods, $thisCalls)
                 : null;
-            $this->applyPhpStanCalls($index, $jobs, $recordsByFile, $progress, $vendors, $vendorScopes, $vendorDepth === 1, [], $dispatch, $state, 'project', $resolvedWrites);
+            $this->applyPhpStanCalls($index, $jobs, $recordsByFile, $progress, $vendors, $vendorScopes, $vendorDepth === 1, [], $dispatch, $state, 'project', $thisCalls, $resolvedWrites);
         }
 
         if ($useCache) {
@@ -470,20 +471,39 @@ final class ProjectIndexer
      * @param array<string, ClassInfo> $classes
      * @param array<string, MethodInfo> $methods
      */
-    private function dispatchFingerprint(string $seed, array $classes, array $methods): string
+    private function dispatchFingerprint(string $seed, array $classes, array $methods, ?ThisCallSites $thisCalls = null): string
     {
         $hash = hash_init('sha256');
-        hash_update($hash, serialize($seed));
+        hash_update($hash, serialize([1, $seed]));
+        $overrideFlags = [];
         foreach ($classes as $class) {
             $localMethods = [];
             foreach ($class->methods as $name => $method) {
                 $localMethods[$name] = [$method->id, $method->abstract];
             }
             hash_update($hash, serialize([$class->name, $class->parent, $class->abstractContract, $class->interfaces, $class->ancestors, $localMethods]));
+
+            if ($thisCalls !== null && $class->methods !== []) {
+                $ancestors = [];
+                $parent = $class->parent;
+                while (isset($classes[$parent]) && !isset($ancestors[$parent])) {
+                    $base = $classes[$parent];
+                    $ancestors[$parent] = true;
+
+                    if (!$base->abstractContract) {
+                        foreach (array_intersect_key($base->methods, $localMethods) as $method) {
+                            $overrideFlags[$method->id] ??= $thisCalls->canOverride($method);
+                        }
+                    }
+                    $parent = $base->parent;
+                }
+            }
         }
         foreach ($methods as $method) {
             hash_update($hash, serialize([$method->id, $method->paramTypes, $method->minArgs, $method->variadic, $method->vendor ? $method->file : null]));
         }
+        // The cached declaration format omits visibility and final modifiers.
+        hash_update($hash, serialize($overrideFlags));
 
         return hash_final($hash);
     }
@@ -584,7 +604,7 @@ final class ProjectIndexer
      * @param array<string, list<CallRecord>> $recordsByFile
      * @param null|callable(string, array<string, mixed>): void $progress
      */
-    private function indexVendorLeaves(ProjectIndex $index, Parser $parser, ComposerVendors $vendors, IndexCache $vendorCache, string $projectRoot, array $files, array $jobs, array $recordsByFile, ?string $target, ?callable $progress, ?string $dispatch, array $state, array $composerScopes, array &$writes): void
+    private function indexVendorLeaves(ProjectIndex $index, Parser $parser, ComposerVendors $vendors, IndexCache $vendorCache, string $projectRoot, array $files, array $jobs, array $recordsByFile, ?string $target, ?callable $progress, ?string $dispatch, array $state, array $composerScopes, ThisCallSites $thisCalls, array &$writes): void
     {
         $groups = [];
         $variants = [];
@@ -635,7 +655,7 @@ final class ProjectIndexer
                 $classes,
                 $methods,
             );
-            $this->applyPhpStanCalls($scoped, $group, $recordsByFile, $progress, $vendors, $bindings, true, $aliases, $fingerprint, $state, 'installation:' . $scope, $writes);
+            $this->applyPhpStanCalls($scoped, $group, $recordsByFile, $progress, $vendors, $bindings, true, $aliases, $fingerprint, $state, 'installation:' . $scope, $thisCalls, $writes);
         }
 
         $uniqueIds = [];
@@ -920,12 +940,14 @@ final class ProjectIndexer
         ?string $fingerprint,
         array $state,
         string $scope,
+        ThisCallSites $thisCalls,
         array &$writes,
     ): void {
         $cache = $index->fileCache;
         $previous = $fingerprint === null ? [] : $cache->resolvedCalls($scope, $fingerprint);
         $methodResolutionCache = [];
         $visualResolutionCache = [];
+        $thisTargets = [];
         $updated = [];
         $reused = 0;
         $total = array_sum(array_column($jobs, 0));
@@ -947,7 +969,7 @@ final class ProjectIndexer
                 $records = $recordsByFile[$file] ?? $cache->calls($file, $state[$file]['hash'], $generation);
                 $rows = [];
 
-                foreach ($this->resolveCallRows($index, $records, $progress, $vendors, $vendorScopes, $shareIdentical, $vendorAliases, $methodResolutionCache, $visualResolutionCache) as [$offset, $callee, $visualFrom]) {
+                foreach ($this->resolveCallRows($index, $records, $progress, $vendors, $vendorScopes, $shareIdentical, $vendorAliases, $methodResolutionCache, $visualResolutionCache, $thisCalls, $thisTargets) as [$offset, $callee, $visualFrom]) {
                     $record = $records[$offset];
                     $rows[] = [$record->caller, $callee, $record->label, $record->line, $visualFrom];
                 }
@@ -976,9 +998,10 @@ final class ProjectIndexer
      * @param list<CallRecord> $records
      * @param array<string, list<string>> $methodResolutionCache
      * @param array<string, string|null> $visualResolutionCache
+     * @param array<string, list<string>> $thisTargets
      * @return \Generator<array{int, string, ?string}>
      */
-    private function resolveCallRows(ProjectIndex $index, array $records, ?callable $progress, ComposerVendors $vendors, array $vendorScopes, bool $shareIdentical, array $vendorAliases, array &$methodResolutionCache, array &$visualResolutionCache): \Generator
+    private function resolveCallRows(ProjectIndex $index, array $records, ?callable $progress, ComposerVendors $vendors, array $vendorScopes, bool $shareIdentical, array $vendorAliases, array &$methodResolutionCache, array &$visualResolutionCache, ThisCallSites $thisCalls, array &$thisTargets): \Generator
     {
         foreach ($records as $offset => $record) {
             if (!isset($index->methods[$record->caller])) {
@@ -1002,6 +1025,17 @@ final class ProjectIndexer
             $callees = $methodResolutionCache[$resolutionKey] ??= ($record->static
                 ? array_filter([$index->resolveDirectMethod($record->calleeClass, $record->calleeMethod)])
                 : $index->resolveMethods($record->calleeClass, $record->calleeMethod));
+            $caller = $index->methods[$record->caller];
+
+            if (!$record->static && $caller->className === $record->calleeClass && count($callees) === 1) {
+                $base = $index->methods[$callees[0]];
+                $key = $caller->id . '>' . $base->id;
+                $candidates = $thisTargets[$key] ??= $index->inheritedThisTargets($caller, $base, $thisCalls);
+
+                if (count($candidates) > 1 && $thisCalls->usesThis($caller, $record->calleeMethod, $record->line)) {
+                    $callees = $candidates;
+                }
+            }
 
             // Narrow a polymorphic fan-out to the implementor(s) whose signature
             // actually accepts this call site's arguments. Kept conservative: if

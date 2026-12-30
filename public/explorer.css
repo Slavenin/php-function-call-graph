@@ -19,6 +19,13 @@ body.search-open { grid-template-columns: minmax(290px, 340px) minmax(0, 1fr); }
 #graph-count:empty, #diff-summary:empty { display: none; }
 #index-status { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; color: #b3cde4; font-size: 12px; }
 #index-message.loading::before { flex-shrink: 0; }
+#warnings-toggle { color: #ffcb86; border-color: #9c6a37; }
+#warnings-dialog { width: min(660px, calc(100vw - 24px)); max-height: 85dvh;
+  background: #101f30; color: inherit; border: 1px solid #9c6a37; border-radius: 8px; padding: 18px; }
+#warnings-dialog::backdrop { background: #08121fc9; }
+#warnings-dialog h2 { margin-top: 0; }
+#warnings-list { overflow-wrap: anywhere; max-height: 50dvh; overflow-y: auto; padding-left: 22px; }
+#warnings-list li { margin: 6px 0; }
 #lock-toggle { display: inline-flex; align-items: center; gap: 5px; }
 #lock-toggle svg { width: 16px; height: 16px; }
 #lock-toggle[aria-pressed=false] .lock-closed, #lock-toggle[aria-pressed=true] .lock-open { display: none; }

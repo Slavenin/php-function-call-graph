@@ -1,7 +1,7 @@
 <idea-plugin>
     <id>org.phpcallgraph.phpstorm</id>
     <name>PHP Call Graph</name>
-    <version>0.1.5</version>
+    <version>0.1.6</version>
     <vendor>PHP Call Graph contributors</vendor>
     <description>Browse the 3D call graph for the PHP method or function at the editor caret.</description>
     <idea-version since-build="263" until-build="263.*"/>

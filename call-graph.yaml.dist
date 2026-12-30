@@ -1,5 +1,6 @@
 format: sqlite
 out: var/graph/graph.sqlite
+depth: -1
 vendor_depth: 1
 workers: 1
 progress: false
@@ -10,6 +11,27 @@ watch: false
 # project: ../application
 # app_containers:
 #   app: ../application/var/cache/dev/App_KernelDevDebugContainer.xml
+
+# app_rules:
+#   '': # Transitions shared by all applications
+#     transitions:
+#       - {from: 'App\Order::prepare', to: 'App\Order::confirm', route: 'order.session'}
+#   app:
+#     sender_locators:
+#       events:
+#         bus: outbox.bus
+#         locator: App\Messenger\EventSendersLocator
+#         message: App\Message\OutboxEvent
+#         map_argument: 1
+#         fallback_argument: 0
+#         other_messages: continue
+#     transitions:
+#       - from: 'App\Order::save'
+#         to: 'App\OrderListener::onCreated'
+#         route: 'order.created'
+#         event: App\Event\OrderCreated
+#         sender: events
+#         key: order
 
 tests:
   enabled: false

@@ -1,6 +1,8 @@
 package pcg.ide;
 
+import com.intellij.icons.AllIcons;
 import com.intellij.ide.BrowserUtil;
+import com.intellij.ide.ui.laf.darcula.ui.DarculaButtonUI;
 import com.intellij.ide.util.PropertiesComponent;
 import com.intellij.openapi.Disposable;
 import com.intellij.openapi.editor.Editor;
@@ -25,6 +27,8 @@ import com.intellij.ui.content.Content;
 import com.intellij.ui.content.ContentFactory;
 import com.intellij.ui.jcef.JBCefApp;
 import com.intellij.ui.jcef.JBCefBrowser;
+import com.intellij.util.ui.JBUI;
+import com.intellij.util.ui.WrapLayout;
 
 import javax.swing.JButton;
 import javax.swing.JPanel;
@@ -88,12 +92,17 @@ public final class GraphToolWindow implements ToolWindowFactory, DumbAware {
                 panel.add(new JBLabel("Embedded browser unavailable. Use Open in Browser."), BorderLayout.CENTER);
             }
 
-            JPanel toolbar = new JPanel(new FlowLayout(FlowLayout.LEADING, 4, 0));
+            JPanel toolbar = new JPanel(new WrapLayout(FlowLayout.LEADING, JBUI.scale(4), JBUI.scale(2)));
+            JButton openInBrowser = new JButton("Open in Browser", AllIcons.Ide.External_link_arrow);
+            openInBrowser.putClientProperty(DarculaButtonUI.DEFAULT_STYLE_KEY, true);
+            openInBrowser.setDefaultCapable(false);
+            openInBrowser.setToolTipText("Open the current graph with its settings in your browser");
+            openInBrowser.addActionListener(event -> openInBrowser());
+            toolbar.add(openInBrowser);
             addButton(toolbar, "Port…", this::changePort);
             if (embeddedBrowserSupported) {
                 addButton(toolbar, "Reload Page", this::reload);
             }
-            addButton(toolbar, "Open in Browser", () -> BrowserUtil.browse(GraphTarget.url(port, target)));
             panel.add(toolbar, BorderLayout.NORTH);
 
             caretTimer.setRepeats(false);
@@ -179,6 +188,11 @@ public final class GraphToolWindow implements ToolWindowFactory, DumbAware {
             if (browser != null && window.isVisible()) {
                 browser.getCefBrowser().reloadIgnoreCache();
             }
+        }
+
+        private void openInBrowser() {
+            String currentUrl = browser == null ? null : browser.getCefBrowser().getURL();
+            BrowserUtil.browse(GraphSource.browserUrl(currentUrl, savedUrl, port, target));
         }
 
         private void schedule() {

@@ -11,7 +11,7 @@ final class CallGraphBuilder
 {
     /**
      * @param list<string> $traces
-     * @param iterable<GraphEdge> $compiledAsyncEdges
+     * @param iterable<GraphEdge> $compiledAsyncEdges Calls and async transitions from the compiled container.
      * @param list<string> $storedEvidence
      * @param (callable(): void)|null $beforeSave
      */
@@ -50,7 +50,13 @@ final class CallGraphBuilder
             }
         }
         $manualCallSites = $asyncCallSites;
+        $compiledCalls = [];
         foreach ($compiledAsyncEdges as $edge) {
+            if ($edge->kind === 'call') {
+                $compiledCalls[GraphEdge::callSiteKey($edge->from, $edge->to, $edge->file, $edge->line)] ??= $edge;
+                continue;
+            }
+
             if ($edge->file !== '' && $edge->line > 0) {
                 $site = GraphEdge::callSiteKey($edge->from, $edge->to, $edge->file, $edge->line);
                 if (isset($manualCallSites[$site])) {
@@ -76,10 +82,10 @@ final class CallGraphBuilder
                 }
 
                 $hits = 0;
-                if ($observed !== [] || $asyncCallSites !== []) {
+                if ($observed !== [] || $asyncCallSites !== [] || $compiledCalls !== []) {
                     $key = GraphEdge::callSiteKey($call->caller, $call->callee, $call->file, $call->line);
                     $hits = $observed[$key][4] ?? 0;
-                    unset($observed[$key]);
+                    unset($observed[$key], $compiledCalls[$key]);
                     if ($hits === 0 && isset($asyncCallSites[$key])) {
                         continue; // An explicit async route replaces the inferred synchronous call.
                     }
@@ -97,6 +103,19 @@ final class CallGraphBuilder
                     $hits,
                 ));
             }
+        }
+
+        foreach ($compiledCalls as $site => $call) {
+            $hits = $observed[$site][4] ?? 0;
+
+            if ($hits === 0 && isset($asyncCallSites[$site])) {
+                continue;
+            }
+            unset($observed[$site]);
+            $graph->addEdge(new GraphEdge(
+                $call->from, $call->to, $call->label, $call->file, $call->line,
+                evidence: $hits > 0 ? 'confirmed' : 'static', hits: $hits,
+            ));
         }
 
         foreach ($observed as [$from, $to, $file, $line, $hits]) {

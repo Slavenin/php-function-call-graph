@@ -167,7 +167,7 @@ hr { border: 0; border-top: 1px solid #30445a; margin: 13px 0; }
     <fieldset id="grouping">
       <legend>Группировка</legend>
       <label><input id="groupMethods" type="radio" name="group" value="method" checked>Методы</label>
-      <label><input type="radio" name="group" value="class">Классы</label>
+      <label><input id="groupClasses" type="radio" name="group" value="class">Классы</label>
       <label><input type="radio" name="group" value="namespace">Пространства имён</label>
       <button id="refold" type="button" hidden>Свернуть раскрытые группы</button>
     </fieldset>
@@ -280,7 +280,7 @@ function matchingNodes(display, query) {
   const matches = text => text?.toLowerCase().includes(term);
   const matchesMethod = id => matches("\\" + id);
   for (const node of display) {
-    const match = node.kind === "route" ? matches(node.route) || matches(node.queue)
+    const match = node.kind === "route" ? matches(node.route) || matches(node.queue) || matches(node.transport)
       : node.kind === "group" ? matches(node.groupName) || node.members.some(matchesMethod)
       : matchesMethod(node.id);
     if (match) found.add(node.id);
@@ -305,13 +305,15 @@ function createModel(slice, showVendor = true) {
     }
     const route = edge.route ?? edge.label;
     const queue = edge.queue ?? null;
-    const key = JSON.stringify([route, queue, edge.to]);
+    const transport = edge.transport ?? null;
+    const key = JSON.stringify([route, queue, edge.to, ...(transport === null ? [] : [transport])]);
     if (!routes.has(key)) {
       const node = {
         id: "@route:" + key,
         name: "◇ " + route,
         route,
         queue,
+        transport,
         handler: edge.to,
         kind: "route",
         publications: [],
@@ -381,15 +383,21 @@ function isolateRoutes(model, target, statuses, starts, scopes = null) {
   return { nodes, edges };
 }
 
+function groupingName(node, grouping) {
+  if (node.kind !== "method") return null;
+  const separator = node.id.indexOf("::");
+  if (grouping === "class" && separator < 0) return null;
+  const owner = separator < 0 ? node.id : node.id.slice(0, separator);
+  return grouping === "class" ? owner : owner.slice(0, Math.max(0, owner.lastIndexOf("\\")));
+}
+
 function groupedModel(model, view, grouping, expanded, keep) {
   const groups = new Map();
   const nodes = new Map([...view.ids].map(id => [id, model.nodes.get(id)]));
   for (const node of nodes.values()) {
-    if (node.kind !== "method" || keep.has(node.id)) continue;
-    const separator = node.id.indexOf("::");
-    const owner = separator < 0 ? node.id : node.id.slice(0, separator);
-    if (grouping === "class" && separator < 0) continue;
-    const name = grouping === "class" ? owner : owner.slice(0, Math.max(0, owner.lastIndexOf("\\")));
+    if (keep.has(node.id)) continue;
+    const name = groupingName(node, grouping);
+    if (name === null) continue;
     if (!groups.has(name)) groups.set(name, []);
     groups.get(name).push(node.id);
   }
@@ -739,7 +747,15 @@ function siteDetails(edge) {
 }
 
 function routeDetails(node) {
-  return ["Очередь: " + (node.queue ?? "имя не указано"), "Маршрут: " + node.route, "Обработчик: " + node.handler].join("\n");
+  return [...asyncDetails(node), "Обработчик: " + node.handler].join("\n");
+}
+
+function asyncDetails(edge) {
+  return [
+    edge.queue ? "Очередь: " + edge.queue : null,
+    edge.transport ? "Транспорт: " + edge.transport : null,
+    (edge.queue || edge.transport ? "Маршрут: " : "Отложенный переход: ") + edge.route,
+  ].filter(Boolean);
 }
 
 function routeLabel(route) {
@@ -755,8 +771,7 @@ function linkDetails(link) {
   }
   let overview = evidenceNames[link.type];
   if (first.type === "async") {
-    overview = "Очередь: " + (first.queue ?? "имя не указано");
-    if (first.route !== first.queue) overview += "\nМаршрут: " + first.route;
+    overview = asyncDetails(first).join("\n");
   }
   return [overview, ...link.sites.map(edge => edge.from + " → " + edge.to + " · " + siteDetails(edge))].join("\n");
 }
@@ -773,6 +788,36 @@ function sourceNavigation() {
   } catch {
     return null;
   }
+}
+
+function initialGraphView() {
+  try {
+    return window.parent.pcgInitialGraphView?.(document) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function routeEntryKey(entry) {
+  return entry ? JSON.stringify([entry.name, entry.kind, entry.label, [...(entry.apps ?? [])].sort()]) : null;
+}
+
+function initGrouping(redraw, grouping) {
+  const controls = $("grouping");
+  const classes = $("groupClasses");
+  // JCEF can attach its bridge after the graph's first draw.
+  const ideReady = () => {
+    classes.checked = true;
+    redraw();
+  };
+  if (["method", "class", "namespace"].includes(grouping)) controls.querySelector(`[value="${grouping}"]`).checked = true;
+  else if (sourceNavigation()) classes.checked = true;
+  else document.addEventListener("pcg-ide-ready", ideReady, { once: true });
+
+  controls.onchange = () => {
+    document.removeEventListener("pcg-ide-ready", ideReady);
+    redraw();
+  };
 }
 
 function nodeClicks(select, source = sourceNavigation) {
@@ -853,8 +898,9 @@ function drawWhenDirty(composer) {
 }
 
 function renderGraph(sourceModel) {
-  let selected = data.target;
-  let full = mode !== "slice";
+  const initialView = isOverview ? initialGraphView() : null;
+  let selected = sourceModel.nodes.has(initialView?.selected) ? initialView.selected : data.target;
+  let full = typeof initialView?.full === "boolean" ? initialView.full : mode !== "slice";
   let history = [];
   let model = sourceModel;
   let routeEntry = null;
@@ -874,6 +920,15 @@ function renderGraph(sourceModel) {
   let view;
   const findNode = $("findNode");
   const findCount = $("findCount");
+  const graphLegend = $("graphLegend");
+  if (typeof initialView?.search === "string") findNode.value = initialView.search;
+
+  if (Array.isArray(initialView?.filters)) {
+    const savedFilters = new Set(initialView.filters);
+    for (const input of document.querySelectorAll("#filters input")) {
+      input.checked = savedFilters.has(input.value);
+    }
+  }
   let found = new Set();
   let picked = { keys: new Set(), nodes: new Set() };
   const onPath = link => picked.keys.has(link.key);
@@ -962,7 +1017,8 @@ function renderGraph(sourceModel) {
     tip.replaceChildren();
     if (!item) return;
     if (item.kind === "route") {
-      for (const [label, value] of [["Очередь", item.queue], ["Маршрут", item.route], ["Обработчик", item.handler]]) {
+      for (const [label, value] of [["Очередь", item.queue], ["Транспорт", item.transport],
+        [item.queue || item.transport ? "Маршрут" : "Отложенный переход", item.route], ["Обработчик", item.handler]]) {
         if (!value || (label === "Маршрут" && value === item.queue)) continue;
         const heading = document.createElement("strong");
         heading.textContent = label;
@@ -1298,12 +1354,17 @@ function renderGraph(sourceModel) {
     findCount.classList.toggle("miss", query !== "" && !found.size);
   }
 
+  function publishView() {
+    if (isOverview && window !== window.parent) document.dispatchEvent(new Event("graph-view"));
+  }
+
   findNode.addEventListener("input", () => {
     updateMatches();
     updateNodeLegend();
     fitOnStop = false;
     graph.nodeColor(node => nodeColor(node.id)).nodeVal(node => renderedNodeValue(node));
     scheduleScene();
+    publishView();
   });
 
   function draw(keepLayout = false, keepCamera = false) {
@@ -1355,6 +1416,7 @@ function renderGraph(sourceModel) {
     $("near").setAttribute("aria-pressed", String(!full));
     $("all").setAttribute("aria-pressed", String(full));
     counter.textContent = display.length + " из " + sourceModel.nodes.size + " узлов · " + view.edges.length + " из " + sourceModel.edges.length + " связей";
+    publishView();
     if (keepLayout) {
       // Refresh styles on the existing objects without restarting the layout.
       fitOnStop = false;
@@ -1445,18 +1507,32 @@ function renderGraph(sourceModel) {
   });
   if (isOverview) {
     if (overview?.diff) $("freeLayout").checked = true;
+    if (initialView?.layout === "flow") $("flowLayout").checked = true;
+    if (initialView?.layout === "free") $("freeLayout").checked = true;
     $("implementsFilter").hidden = !model.edges.some(edge => edge.type === "implements");
     $("layoutControls").hidden = false;
     const starts = new Set(sourceModel.edges.filter(edge => edge.highlighted).map(edge => edge.from));
     const routeEntries = entries.filter(entry => starts.has(entry.name));
     const chooseEntry = routeEntries.length > 1 || (diffFocus !== null && routeEntries.length === 1);
     $("routeControls").hidden = starts.size === 0;
+    const isolate = $("isolateRoute");
+    isolate.checked = starts.size > 0 && initialView?.isolateRoute === true;
     const picker = $("routePicker");
     const dialog = $("routeDialog");
+    picker.hidden = !isolate.checked || !chooseEntry;
     if (chooseEntry) {
       const names = new Map();
       for (const { name } of routeEntries) names.set(short(name), (names.get(short(name)) ?? 0) + 1);
       let current;
+      function selectRoute(option, entry, caption, title) {
+        current?.setAttribute("aria-pressed", "false");
+        current = option;
+        current.setAttribute("aria-pressed", "true");
+        routeEntry = entry;
+        picker.querySelector("span").textContent = caption;
+        picker.title = title;
+      }
+
       for (const entry of [null, ...routeEntries]) {
         const { name = "", label, apps } = entry ?? {};
         const option = document.createElement("button");
@@ -1465,8 +1541,9 @@ function renderGraph(sourceModel) {
         const detail = [label !== caption ? label : null, apps?.join(", ")].filter(Boolean).join(" · ");
         option.textContent = caption;
         option.title = name;
-        option.setAttribute("aria-pressed", String(!name));
-        if (!name) current = option;
+        const title = [name, detail].filter(Boolean).join("\n");
+        option.setAttribute("aria-pressed", "false");
+        if (!entry || routeEntryKey(entry) === initialView?.routeEntry) selectRoute(option, entry, caption, title);
         if (detail) {
           const route = document.createElement("small");
           route.textContent = detail;
@@ -1475,12 +1552,7 @@ function renderGraph(sourceModel) {
         option.onclick = () => {
           dialog.close();
           if (current === option) return;
-          current.setAttribute("aria-pressed", "false");
-          current = option;
-          current.setAttribute("aria-pressed", "true");
-          routeEntry = entry;
-          picker.querySelector("span").textContent = caption;
-          picker.title = [name, detail].filter(Boolean).join("\n");
+          selectRoute(option, entry, caption, title);
           full = true;
           draw();
         };
@@ -1496,17 +1568,18 @@ function renderGraph(sourceModel) {
         if (event.target === dialog) dialog.close();
       };
     }
-    $("isolateRoute").onchange = () => {
-      picker.hidden = !$("isolateRoute").checked || !chooseEntry;
+    isolate.onchange = () => {
+      picker.hidden = !isolate.checked || !chooseEntry;
       full = true;
       draw();
     };
     const spacing = $("spacing");
+    if (Number.isFinite(initialView?.spacing)) spacing.valueAsNumber = initialView.spacing;
     const linkForce = graph.d3Force("link");
     const chargeForce = graph.d3Force("charge");
     const defaultDistance = linkForce.distance();
     const defaultCharge = chargeForce.strength();
-    let distanceScale = 1;
+    let distanceScale = $("freeLayout").checked ? spacing.valueAsNumber / 120 : 1;
     linkForce.distance((link, index, links) => {
       const distance = defaultDistance(link, index, links);
       if (!compactDiff) return distance * distanceScale;
@@ -1525,6 +1598,7 @@ function renderGraph(sourceModel) {
       full = true;
       draw(false, keepCamera);
     }
+    updateSpacingControls();
     $("layout").onchange = () => applyLayout(false);
     spacing.oninput = updateSpacingControls;
     spacing.onchange = () => applyLayout(true);
@@ -1543,7 +1617,16 @@ function renderGraph(sourceModel) {
   };
   $("all").onclick = () => { full = true; draw(); };
   $("near").onclick = () => { full = false; draw(); };
-  $("grouping").onchange = () => { expandedGroups.clear(); draw(); };
+  initGrouping(() => { expandedGroups.clear(); draw(); }, initialView?.grouping);
+  if (["class", "namespace"].includes(initialView?.grouping) && Array.isArray(initialView.expandedGroups)) {
+    const requested = new Set(initialView.expandedGroups);
+    for (const node of sourceModel.nodes.values()) {
+      const name = groupingName(node, initialView.grouping);
+      if (name === null) continue;
+      const id = "@" + initialView.grouping + ":" + name;
+      if (requested.has(id)) expandedGroups.add(id);
+    }
+  }
   $("refold").onclick = () => { expandedGroups.clear(); draw(); };
   $("vendorFilter").hidden = mode !== "slice" || !data.nodes.some(node => node.vendor && node.id !== data.target);
   if (mode !== "slice") {
@@ -1571,7 +1654,7 @@ function renderGraph(sourceModel) {
     if (!query) return;
     const async = $("filters").querySelector('[value="async"]').checked;
     const matches = [...sourceModel.nodes.values()].filter(node => (node.kind !== "route" || async)
-      && [node.id, node.route, node.queue].some(value => value?.toLowerCase().includes(query)));
+      && [node.id, node.route, node.queue, node.transport].some(value => value?.toLowerCase().includes(query)));
     matches.slice(0, 20).forEach(node => row($("matches"), node.id, node.name, node.kind === "route" ? colors.async : colors.incoming));
     if (!matches.length) $("matches").textContent = "Совпадений нет";
     else if (matches.length > 20) $("matches").append("Уточните запрос · найдено " + matches.length);
@@ -1579,10 +1662,25 @@ function renderGraph(sourceModel) {
 
   $("routeKey").textContent = diffFocus ? "Толстые стрелки ведут прямо к выбранному методу."
     : "Толстые стрелки — пути от точек входа к цели.";
+  graphLegend.open = typeof initialView?.legend === "boolean" ? initialView.legend
+    : stage.clientWidth >= 900 && stage.clientHeight >= 450;
+  graphLegend.hidden = false;
+  graphLegend.addEventListener("toggle", publishView);
   draw();
   if (diffFocus) window.focusDiffMethod = focusDiffMethod;
-  $("graphLegend").open = stage.clientWidth >= 900 && stage.clientHeight >= 450;
-  $("graphLegend").hidden = false;
+  if (isOverview) window.readGraphView = () => ({
+    grouping: $("grouping").querySelector("input:checked").value,
+    expandedGroups: [...expandedGroups],
+    layout: $("freeLayout").checked ? "free" : "flow",
+    spacing: $("spacing").valueAsNumber,
+    filters: [...document.querySelectorAll("#filters input:checked")].map(input => input.value),
+    isolateRoute: $("isolateRoute").checked,
+    routeEntry: routeEntryKey(routeEntry),
+    selected,
+    full,
+    search: findNode.value,
+    legend: graphLegend.open,
+  });
 }
 
 try {

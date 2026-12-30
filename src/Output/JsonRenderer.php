@@ -41,7 +41,7 @@ final class JsonRenderer
                 'kind' => $edge->kind,
                 'route' => $edge->route,
                 'queue' => $edge->queue,
-            ], $slice->edges),
+            ] + ($edge->transport === null ? [] : ['transport' => $edge->transport]), $slice->edges),
         ];
     }
 

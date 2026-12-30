@@ -13,13 +13,14 @@ vm.runInNewContext(script, context);
 context.short = id => id;
 {
   const methods = ['App\\Order::save', 'Other\\Order::save', 'Other\\Order::getId'];
-  const route = { id: '@route:internal', kind: 'route', route: 'Order.Created', queue: 'billing.jobs' };
+  const route = { id: '@route:internal', kind: 'route', route: 'Order.Created', queue: 'billing.jobs', transport: 'async_mail' };
   const visible = [...methods.map(id => ({ id, kind: 'method' })), route];
   const find = (term, display = visible) => [...context.matchingNodes(display, term)];
   assert.deepEqual(find('OrDeR::sAvE'), methods.slice(0, 2));
   assert.deepEqual(find('\\APP\\Order'), [methods[0]]);
   assert.deepEqual(find('billing'), [route.id]);
   assert.deepEqual(find('created'), [route.id]);
+  assert.deepEqual(find('async_mail'), [route.id]);
   assert.deepEqual(find('internal'), [], 'Internal route IDs are not searchable labels.');
   assert.deepEqual(find('save', visible.slice(2)), [], 'Filtered-out nodes are not counted.');
   const folded = { kind: 'group', id: '@class:Other\\Order', groupName: 'Other\\Order', members: methods.slice(1) };
@@ -41,6 +42,18 @@ assert.equal(contractView.directions.size, 0);
 assert.equal(context.neighborhood(contractModel, 'contract', true, new Set(['static'])).links.length, 0);
 
 vm.runInNewContext(template.slice(template.indexOf('function siteDetails('), template.indexOf('function verticalFov(')), context);
+{
+  const model = context.createModel({
+    target: 'handler',
+    nodes: [{ id: 'publisher' }, { id: 'handler' }],
+    edges: ['red', 'blue'].map(transport => ({ from: 'publisher', to: 'handler', kind: 'async',
+      route: 'order.created', queue: 'orders', transport })),
+  });
+  const routes = [...model.nodes.values()].filter(node => node.kind === 'route');
+  assert.equal(routes.length, 2);
+  assert.match(context.routeDetails(routes[0]), /Транспорт: red/);
+  assert.match(context.routeDetails({route:'session', handler:'checkout'}), /Отложенный переход: session/);
+}
 assert.equal(context.linkDetails(contractView.links[0]), 'Реализация контракта\nimplementation\nКонтракт · contract\nRates.php:7');
 
 {

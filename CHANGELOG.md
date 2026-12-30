@@ -1,3 +1,39 @@
+# PHP Call Graph 0.7.0
+
+## PhpStorm plugin 0.1.6
+
+- The tool window groups methods by class by default. The standalone browser
+  still starts in method view.
+- **Open in Browser** opens the graph currently displayed in the IDE, including
+  branch changes. The link preserves the selected method, application, depth,
+  grouping, expanded groups, layout, branch spacing, filters, route and search.
+  The camera fits the graph to the new window.
+
+## Calls, messages and events
+
+- Inherited methods now show calls to subclass overrides through `$this`.
+- The indexer follows synchronous Messenger handlers, Symfony event listeners
+  and direct OldSound RabbitMQ publications. It resolves more Messenger
+  dispatches through typed parameters, local variables and envelopes.
+- YAML `app_rules` describes custom sender locators and transitions through
+  storage between requests. The graph distinguishes the logical route,
+  transport and physical queue.
+- The CLI and explorer report missing listener methods and incompatible event
+  types in the compiled Symfony XML.
+- The web client retries a failed connection during NetworkX startup and
+  allows up to 30 seconds for the service to load a new index.
+
+## Upgrading from 0.6.0
+
+- The new default `depth: -1` removes the hop limit. Setting `depth: 8` restores
+  the previous overview depth. The overview still limits the number of methods
+  and edges to 2,000 and 6,000 respectively.
+- `docker compose up -d --build web` rebuilds the analysis and watch services.
+  The next index build upgrades compatible SQLite snapshots while retaining
+  method IDs. With watch disabled, the command is `pcg --no-watch --no-run`.
+- The [plugin ZIP for PhpStorm 2026.3](https://github.com/Slavenin/php-function-call-graph/releases/download/0.7.0/php-call-graph-phpstorm.zip)
+  installs via **Settings → Plugins → Install Plugin from Disk**.
+
 # PHP Call Graph 0.6.0
 
 ## Branch changes

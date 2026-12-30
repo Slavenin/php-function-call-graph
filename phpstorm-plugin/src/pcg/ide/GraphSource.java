@@ -23,6 +23,17 @@ final class GraphSource {
         }
     }
 
+    static String browserUrl(String currentUrl, String savedUrl, int port, String target) {
+        if (isExplorerPage(currentUrl, port)) {
+            return currentUrl;
+        }
+
+        if (isExplorerPage(savedUrl, port)) {
+            return savedUrl;
+        }
+        return GraphTarget.url(port, target);
+    }
+
     static Path localFile(Path projectRoot, String name) {
         try {
             Path relative = Path.of(name);

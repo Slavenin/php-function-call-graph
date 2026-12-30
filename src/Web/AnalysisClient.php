@@ -12,6 +12,8 @@ use RuntimeException;
 final class AnalysisClient
 {
     private const MAX_BODY_BYTES = 16 * 1024 * 1024;
+    private const RESPONSE_TIMEOUT_SECONDS = 30.0;
+    private const CONNECTION_RETRY_THRESHOLD_NS = 1_500_000_000;
 
     public function __construct(private readonly string $baseUrl)
     {
@@ -32,11 +34,18 @@ final class AnalysisClient
         $context = stream_context_create(['http' => [
             'method' => 'GET',
             'header' => ['Accept: application/json', 'Connection: close'],
-            'timeout' => 5.0,
+            'timeout' => self::RESPONSE_TIMEOUT_SECONDS,
             'follow_location' => 0,
             'ignore_errors' => true,
         ]]);
+        $started = hrtime(true);
         $body = @file_get_contents($uri, false, $context, 0, self::MAX_BODY_BYTES + 1);
+
+        if ($body === false && empty($http_response_header) && hrtime(true) - $started < self::CONNECTION_RETRY_THRESHOLD_NS) {
+            // The analysis container may still be importing NetworkX before it can accept connections.
+            usleep(1_000_000);
+            $body = @file_get_contents($uri, false, $context, 0, self::MAX_BODY_BYTES + 1);
+        }
         $headers = $http_response_header ?? [];
         preg_match('~^HTTP/\S+ (\d{3})(?: |$)~', $headers[0] ?? '', $status);
         match ($status[1] ?? '') {

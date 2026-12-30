@@ -21,8 +21,14 @@ final class CompiledContainerMetadata
     private const CALLBACK = '\RemoteTransportRabbitMqBridgeBundle\Server\Transport\AsyncCallback';
     private const MESSAGE_BUS = 'Symfony\Component\Messenger\MessageBus';
     private const SEND_MESSAGE = 'Symfony\Component\Messenger\Middleware\SendMessageMiddleware';
+    private const HANDLE_MESSAGE = 'Symfony\Component\Messenger\Middleware\HandleMessageMiddleware';
+    private const SENDERS_LOCATOR = 'Symfony\Component\Messenger\Transport\Sender\SendersLocator';
+    private const HANDLERS_LOCATOR = 'Symfony\Component\Messenger\Handler\HandlersLocator';
     private const HANDLER_DESCRIPTOR = 'Symfony\Component\Messenger\Handler\HandlerDescriptor';
     private const EVENT_DISPATCHER = 'Symfony\Component\EventDispatcher\EventDispatcher';
+    private const RABBIT_PRODUCER = 'OldSound\RabbitMqBundle\RabbitMq\Producer';
+    private const RABBIT_CONSUMER = 'OldSound\RabbitMqBundle\RabbitMq\Consumer';
+    private const RABBIT_BATCH_CONSUMER = 'OldSound\RabbitMqBundle\RabbitMq\BatchConsumer';
 
     private readonly SimpleXMLElement $xml;
     private readonly string $namespace;
@@ -30,6 +36,9 @@ final class CompiledContainerMetadata
     private array $definitions = [];
     /** @var array<string, list<string>>|null */
     private ?array $senders = null;
+    /** @var array<string, true> */
+    private array $senderTypes = [];
+    private bool $senderMapKnown = false;
     /** @var array<string, array<string, list<array{class: string, method: string, transport: ?string}>>>|null */
     private ?array $handlers = null;
     /** @var array<string, array{queue: ?string}|null> */
@@ -55,21 +64,32 @@ final class CompiledContainerMetadata
         }
     }
 
-    public static function extract(string $source, string|false $routes): array
+    public static function extract(string $source, string|false $routes, array $locatorRules = []): array
     {
         $container = new self($source);
         $services = $container->services();
         [$proxies, $unsupportedProxies] = $container->proxies();
         $senders = $container->messengerSenders();
         $handlers = $container->messengerHandlers();
-        $buses = $senders === [] ? [] : $container->messengerBuses($handlers);
-        $arguments = $container->constructorArguments($proxies, $buses);
+        $buses = $container->messengerBuses($handlers);
+        $locators = $container->senderLocators($locatorRules, $buses);
+        $listeners = $container->eventListeners();
+        $consumers = $container->consumers();
+        $rabbit = $container->directRabbitRoutes($consumers);
+        $arguments = $container->constructorArguments($proxies, $buses, $rabbit['producers'], $listeners);
 
         return [
             'services' => $services,
             'unsupportedProxies' => $unsupportedProxies,
             'arguments' => $arguments,
-            'consumers' => $container->consumers(),
+            'consumers' => $consumers,
+            'rabbit' => $rabbit,
+            'buses' => $buses,
+            'locators' => $locators,
+            'listeners' => $listeners,
+            'dispatcherAliases' => $container->dispatcherAliases($listeners),
+            'senderTypes' => $container->senderTypes,
+            'standardLocator' => $container->senderMapKnown ? $container->attribute($container->definition('messenger.senders_locator'), 'id') : null,
             'senders' => $senders,
             'handlers' => $handlers,
             'transports' => array_filter($container->transports),
@@ -115,14 +135,12 @@ final class CompiledContainerMetadata
         return [$proxies, $unsupported];
     }
 
-    /** @return array<string, string> */
+    /** @return array<string, list<array{string, ?string}>> */
     private function messengerBuses(array $handlers): array
     {
         $buses = [];
-        foreach (array_keys($handlers) as $bus) {
-            $service = $this->definition($bus);
-
-            if ($service === null || $this->className($service) !== self::MESSAGE_BUS) {
+        foreach ($this->definitions as $bus => $service) {
+            if ($this->className($service) !== self::MESSAGE_BUS) {
                 continue;
             }
             $stack = $this->children($service)->argument[0] ?? null;
@@ -130,31 +148,86 @@ final class CompiledContainerMetadata
             if ($stack === null) {
                 continue;
             }
+            $buses[$bus] = [];
             foreach ($this->children($stack)->argument as $middleware) {
                 $service = $this->argumentService($middleware);
+                $class = $this->className($service);
 
-                if ($service === null || $this->className($service) !== self::SEND_MESSAGE) {
+                if ($class !== self::SEND_MESSAGE && $class !== self::HANDLE_MESSAGE) {
                     continue;
                 }
                 $locator = $this->argumentService($this->children($service)->argument[0] ?? null);
+                $id = $this->attribute($locator, 'id');
 
-                if ($this->attribute($locator, 'id') === 'messenger.senders_locator') {
-                    $buses[$bus] = $bus;
-                    break;
+                if ($class === self::SEND_MESSAGE) {
+                    $buses[$bus][] = ['send', $id === '' ? null : $id];
+                } else {
+                    $known = isset($handlers[$bus]) && $id === $bus . '.messenger.handlers_locator'
+                        && $this->className($locator) === self::HANDLERS_LOCATOR;
+                    $buses[$bus][] = ['handle', $known ? $id : null];
                 }
             }
         }
         return $buses;
     }
 
+    private function senderLocators(array $rules, array $buses): array
+    {
+        $result = [];
+        foreach ($rules as $name => $rule) {
+            $bus = $rule['bus'];
+            $locator = $this->definition($rule['locator']);
+            $id = $this->attribute($locator, 'id');
+
+            if ($id === '' || !in_array(['send', $id], $buses[$bus] ?? [], true)) {
+                continue;
+            }
+            $args = $this->children($locator)->argument;
+            $map = $args[$rule['map_argument']] ?? null;
+
+            if ($map === null || $this->attribute($map, 'type') !== 'collection') {
+                continue;
+            }
+            $transports = [];
+            foreach ($this->children($map)->argument as $option) {
+                $key = $this->attribute($option, 'key');
+
+                if ($key === '') {
+                    continue 2;
+                }
+                $transports[$key] = array_key_exists($key, $transports) ? null : $this->transportReference($option);
+            }
+            $fallback = isset($rule['fallback_argument']) ? $this->transportReference($args[$rule['fallback_argument']] ?? null) : null;
+            $result[$name] = [
+                'bus' => $bus,
+                'id' => $id,
+                'message' => $rule['message'],
+                'continue' => ($rule['other_messages'] ?? null) === 'continue',
+                'map' => $transports,
+                'fallback' => $fallback,
+            ];
+        }
+
+        return $result;
+    }
+
+    private function transportReference(?SimpleXMLElement $arg): ?string
+    {
+        $id = $this->attribute($this->argumentService($arg), 'id');
+        $prefix = 'messenger.transport.';
+        $name = str_starts_with($id, $prefix) ? substr($id, strlen($prefix)) : null;
+
+        return $name !== null && $this->messengerTransport($name) !== null ? $name : null;
+    }
+
     /**
      * @param array<string, string> $proxies
-     * @param array<string, string> $buses
+     * @param array<string, list<array{string, ?string}>> $buses
      * @return array<string, array<string, list<array<int|string, string>>>>
      */
-    private function constructorArguments(array $proxies, array $buses): array
+    private function constructorArguments(array $proxies, array $buses, array $producers, array $listeners): array
     {
-        $definitions = ['di' => [], 'proxy' => [], 'messenger' => []];
+        $definitions = ['di' => [], 'proxy' => [], 'messenger' => [], 'rabbit' => [], 'dispatcher' => []];
 
         // Every instance, including inline services and factory-created instances, contributes to ambiguity.
         foreach ($this->xml->xpath('//*[local-name()="service"][@class]') ?: [] as $service) {
@@ -164,7 +237,7 @@ final class CompiledContainerMetadata
                 continue;
             }
 
-            $arguments = ['di' => [], 'proxy' => [], 'messenger' => []];
+            $arguments = ['di' => [], 'proxy' => [], 'messenger' => [], 'rabbit' => [], 'dispatcher' => []];
             $children = $this->children($service);
 
             if ($children->factory->count() === 0) {
@@ -175,10 +248,12 @@ final class CompiledContainerMetadata
                     $target = $this->argumentService($arg);
                     $id = $this->attribute($target, 'id');
                     $arguments['proxy'][$key] = $proxies[$id] ?? '';
-                    $arguments['messenger'][$key] = $buses[$id] ?? '';
+                    $arguments['messenger'][$key] = isset($buses[$id]) ? $id : '';
+                    $arguments['rabbit'][$key] = isset($producers[$id]) ? $id : '';
                     $isDirect = $target !== null
                         && $this->children($target)->factory->count() === 0
                         && $this->attribute($target, 'abstract') !== 'true';
+                    $arguments['dispatcher'][$key] = $isDirect && isset($listeners[$id]) ? $id : '';
                     $arguments['di'][$key] = $isDirect ? $this->className($target) : '';
                     ++$position;
                 }
@@ -215,11 +290,152 @@ final class CompiledContainerMetadata
             $consumers = [];
             foreach (array_keys($this->definitions) as $id) {
                 if (str_starts_with((string) $id, 'old_sound_rabbit_mq.') && str_ends_with((string) $id, '_consumer')) {
-                    $consumers[$id] = $this->consumer((string) $id);
+                    $consumer = $this->consumer((string) $id);
+
+                    if ($consumer !== null) {
+                        $consumers[$id] = $consumer;
+                    }
                 }
             }
         }
         return $consumers;
+    }
+
+    private function directRabbitRoutes(array &$consumers): array
+    {
+        $producers = $bindings = [];
+        foreach ($this->definitions as $id => $service) {
+            $class = $this->className($service);
+
+            if (!in_array($class, [self::RABBIT_PRODUCER, self::RABBIT_CONSUMER, self::RABBIT_BATCH_CONSUMER], true)) {
+                continue;
+            }
+            $producer = $class === self::RABBIT_PRODUCER;
+            $method = $producer ? 'setDefaultRoutingKey' : 'setRoutingKey';
+            $children = $this->children($service);
+            $connection = $this->attribute($this->argumentService($children->argument[0] ?? null), 'id');
+
+            if ($connection === '' || $children->factory->count() !== 0 || $this->attribute($service, 'abstract') === 'true'
+                || !in_array($this->attribute($children->argument[0], 'key'), ['', '$conn'], true)
+                || isset($children->argument[1]) && $this->attribute($children->argument[1], 'type') !== 'null') {
+                continue;
+            }
+            $settings = $this->rabbitSettings($service, $producer ? ['setExchangeOptions', $method]
+                : ['setExchangeOptions', 'setQueueOptions', 'setCallback', $method]);
+
+            if ($settings === null) {
+                continue;
+            }
+            $exchange = $this->rabbitOptions($settings['setExchangeOptions'] ?? null);
+            $route = $this->rabbitString($exchange['name'] ?? null);
+            $type = $this->rabbitString($exchange['type'] ?? null);
+            $key = $type === 'direct' && array_key_exists($method, $settings) ? $this->rabbitString($settings[$method]) : '';
+
+            if ($route === null || $route === '' || !in_array($type, ['direct', 'fanout'], true) || $key === null) {
+                continue;
+            }
+
+            if ($producer) {
+                $producers[$id] = compact('connection', 'route', 'type', 'key');
+                continue;
+            }
+            $options = $this->rabbitOptions($settings['setQueueOptions'] ?? null);
+            $queue = $this->rabbitString($options['name'] ?? null);
+            $callback = isset($settings['setCallback']) ? $this->children($settings['setCallback'])->argument : null;
+
+            if ($queue === null || $queue === '' || $callback?->count() !== 2) {
+                continue;
+            }
+            $handler = $this->argumentService($callback[0]);
+            $action = $this->rabbitString($callback[1]);
+            $handlerClass = $this->className($handler);
+
+            if ($handlerClass === '' || $action === null || $action === '') {
+                continue;
+            }
+            $target = $this->hasClassSuffix($handler, self::CALLBACK) ? $this->consumer($id)
+                : ['class' => $handlerClass, 'method' => $action, 'queue' => $queue];
+
+            if ($target === null || (array_key_exists($id, $consumers) && $consumers[$id] !== $target)) {
+                continue;
+            }
+            $consumers[$id] = $target;
+            $keys = [$key];
+
+            if ($type === 'direct' && isset($options['routing_keys'])) {
+                $configured = $this->rabbitOptions($options['routing_keys'], false);
+
+                if ($configured === null) {
+                    continue;
+                }
+
+                if ($configured !== []) {
+                    $keys = array_map($this->rabbitString(...), $configured);
+                }
+            }
+
+            if (!in_array(null, $keys, true)) {
+                foreach ($keys as $binding) {
+                    $bindings[$connection][$type][$route][$binding][] = $target;
+                }
+            }
+        }
+
+        return compact('producers', 'bindings');
+    }
+
+    /** @param list<string> $methods */
+    private function rabbitSettings(SimpleXMLElement $service, array $methods): ?array
+    {
+        $settings = [];
+        foreach ($this->children($service)->call as $call) {
+            $method = $this->attribute($call, 'method');
+
+            if (!in_array($method, $methods, true)) {
+                continue;
+            }
+            $args = $this->children($call)->argument;
+
+            if (isset($settings[$method]) || $args->count() !== 1) {
+                return null;
+            }
+            $settings[$method] = $args[0];
+        }
+
+        return $settings;
+    }
+
+    private function rabbitOptions(?SimpleXMLElement $collection, bool $named = true): ?array
+    {
+        if ($collection === null || $this->attribute($collection, 'type') !== 'collection') {
+            return null;
+        }
+        $options = [];
+        foreach ($this->children($collection)->argument as $option) {
+            $key = $this->attribute($option, 'key');
+
+            if ($named && ($key === '' || isset($options[$key]))) {
+                return null;
+            }
+
+            if ($named) {
+                $options[$key] = $option;
+            } else {
+                $options[] = $option;
+            }
+        }
+
+        return $options;
+    }
+
+    private function rabbitString(?SimpleXMLElement $arg): ?string
+    {
+        if ($arg === null || !in_array($this->attribute($arg, 'type'), ['', 'string'], true)) {
+            return null;
+        }
+        $value = (string) $arg;
+
+        return str_contains($value, '%') ? null : $value;
     }
 
     /** @return iterable<array{string, string, string, string}> */
@@ -232,23 +448,12 @@ final class CompiledContainerMetadata
                 continue;
             }
 
-            if ($id === 'event_dispatcher' || $class === self::EVENT_DISPATCHER) {
-                yield from $this->dispatcherListeners($service);
-            }
-
             $commands = [];
             foreach ($this->children($service)->tag as $tag) {
                 $name = $this->attribute($tag, 'name');
 
                 if ($name === 'console.command') {
                     $commands[$this->attribute($tag, 'command')] = true;
-                } elseif ($name === 'kernel.event_listener') {
-                    $event = $this->attribute($tag, 'event');
-                    $method = $this->attribute($tag, 'method');
-
-                    if ($event !== '' && $method !== '') {
-                        yield [$class, $method, 'listener', $event];
-                    }
                 }
             }
 
@@ -261,7 +466,71 @@ final class CompiledContainerMetadata
         }
     }
 
-    /** @return iterable<array{string, string, string, string}> */
+    /** @return array<string, array<string, list<array{string, string}>>> */
+    private function eventListeners(): array
+    {
+        $dispatchers = [];
+        $main = $this->attribute($this->definition('event_dispatcher'), 'id') ?: 'event_dispatcher';
+        foreach ($this->definitions as $id => $service) {
+            $class = $this->className($service);
+
+            if ($class === '' || $this->attribute($service, 'abstract') === 'true') {
+                continue;
+            }
+
+            if ($id === $main || $class === self::EVENT_DISPATCHER) {
+                $dispatchers[$id] ??= [];
+            }
+            foreach ($this->children($service)->tag as $tag) {
+                if ($this->attribute($tag, 'name') !== 'kernel.event_listener') {
+                    continue;
+                }
+                $dispatcher = $this->attribute($tag, 'dispatcher');
+                $event = $this->attribute($tag, 'event');
+                $method = $this->attribute($tag, 'method');
+
+                if ($event === '' || $method === '') {
+                    continue;
+                }
+                $target = $dispatcher === '' ? $main : $this->attribute($this->definition($dispatcher), 'id');
+
+                if ($target !== '') {
+                    $dispatchers[$target][$event][$class . '::' . strtolower($method)] = [$class, $method];
+                }
+            }
+        }
+        foreach ($dispatchers as $id => &$events) {
+            $service = $this->definition($id);
+
+            if ($service !== null) {
+                foreach ($this->dispatcherListeners($service) as [$class, $method, $event]) {
+                    $events[$event][$class . '::' . strtolower($method)] = [$class, $method];
+                }
+            }
+            $events = array_map(array_values(...), $events);
+        }
+        unset($events);
+
+        return $dispatchers;
+    }
+
+    private function dispatcherAliases(array $listeners): array
+    {
+        $aliases = [];
+        foreach ($this->definitions as $id => $service) {
+            if ($this->attribute($service, 'alias') !== '') {
+                $target = $this->attribute($this->definition($id), 'id');
+
+                if (isset($listeners[$target])) {
+                    $aliases[$id] = $target;
+                }
+            }
+        }
+
+        return $aliases;
+    }
+
+    /** @return iterable<array{string, string, string}> */
     private function dispatcherListeners(SimpleXMLElement $dispatcher): iterable
     {
         foreach ($this->children($dispatcher)->call as $call) {
@@ -291,7 +560,7 @@ final class CompiledContainerMetadata
             $method = $this->stringArgument($parts[1]);
 
             if ($class !== '' && $method !== null && $this->attribute($service, 'abstract') !== 'true') {
-                yield [$class, $method, 'listener', $event];
+                yield [$class, $method, $event];
             }
         }
     }
@@ -343,15 +612,31 @@ final class CompiledContainerMetadata
         $locator = $this->definition('messenger.senders_locator');
         $map = $locator === null ? null : ($this->children($locator)->argument[0] ?? null);
 
-        if ($map === null) {
+        if ($map === null || $this->className($locator) !== self::SENDERS_LOCATOR || $this->attribute($map, 'type') !== 'collection') {
             return $this->senders;
         }
+        $this->senderMapKnown = true;
         foreach ($this->children($map)->argument as $message) {
             $type = ltrim($this->attribute($message, 'key'), '\\');
-            foreach ($this->children($message)->argument as $sender) {
+
+            if ($type === '') {
+                $this->senderMapKnown = false;
+                continue;
+            }
+            $names = $this->children($message)->argument;
+
+            if ($names->count() !== 0 || !in_array($this->attribute($message, 'type'), ['collection', 'iterator'], true)) {
+                $this->senderTypes[$type] = true;
+            }
+            foreach ($names as $sender) {
                 $name = $this->stringArgument($sender);
 
-                if ($type !== '' && $name !== null && $this->messengerTransport($name) !== null) {
+                if ($name !== null && str_starts_with($name, 'messenger.transport.')) {
+                    $name = substr($name, strlen('messenger.transport.'));
+                }
+                $name ??= $this->transportReference($sender);
+
+                if ($name !== null && $this->messengerTransport($name) !== null) {
                     $this->senders[$type][] = $name;
                 }
             }
@@ -441,27 +726,76 @@ final class CompiledContainerMetadata
             }
         }
 
-        // shortcut: unknown factories and environment DSNs need resolved transport metadata.
-        if (!preg_match('~^(?:(?:amqps?|redis(?:s)?|doctrine|sqs|beanstalkd)://|%env\((?:resolve:)?(?:RABBITMQ|AMQP)_URL\)%)~i', $dsn)) {
+        $environmentDsn = preg_match('~^%env\((?:resolve:)?(?:RABBITMQ|AMQP)_URL\)%~i', $dsn, $match) === 1;
+        $amqp = $environmentDsn || preg_match('~^amqps?://~i', $dsn) === 1;
+
+        if (!$amqp && !preg_match('~^(?:redis(?:s)?|doctrine|sqs|beanstalkd)://~i', $dsn)) {
             return $this->transports[$name] = null;
         }
-        $queues = [];
 
-        if (isset($args[1])) {
-            foreach ($this->children($args[1])->argument as $option) {
-                if ($this->attribute($option, 'key') === 'queues') {
-                    foreach ($this->children($option)->argument as $queue) {
-                        $key = $this->attribute($queue, 'key');
+        return $this->transports[$name] = [
+            'queue' => $this->messengerQueue($args[1] ?? null, $dsn, $amqp, $environmentDsn ? $match[0] : null),
+        ];
+    }
 
-                        if ($key !== '' && !str_contains($key, '%')) {
-                            $queues[$key] = true;
-                        }
-                    }
+    private function messengerQueue(?SimpleXMLElement $options, string $dsn, bool $amqp, ?string $environmentPrefix): ?string
+    {
+        if ($options !== null && $this->attribute($options, 'type') !== 'collection') {
+            return null;
+        }
+        $queues = null;
+        foreach ($options === null ? [] : $this->children($options)->argument as $option) {
+            if ($this->attribute($option, 'key') === 'queues') {
+                if ($queues !== null || $this->attribute($option, 'type') !== 'collection') {
+                    return null;
+                }
+                $queues = [];
+                foreach ($this->children($option)->argument as $queue) {
+                    $queues[$this->attribute($queue, 'key')] = true;
                 }
             }
         }
 
-        return $this->transports[$name] = ['queue' => count($queues) === 1 ? array_key_first($queues) : null];
+        if (!$amqp) {
+            return self::singleQueue($queues ?? []);
+        }
+        // Symfony selects the AMQP queue from DSN options and the configured queues.
+        // Use a dummy host for an unresolved URL prefix. Only its static suffix is read.
+        $url = $environmentPrefix === null ? $dsn : 'amqp://localhost' . substr($dsn, strlen($environmentPrefix));
+        $parsed = parse_url($url);
+
+        if ($parsed === false && !in_array($url, ['amqp://', 'amqps://'], true)) {
+            return self::singleQueue($queues ?? []);
+        }
+        parse_str($parsed['query'] ?? '', $query);
+
+        if (array_key_exists('queues', $query)) {
+            if (!is_array($query['queues'])) {
+                return null;
+            }
+            $queues = ($queues ?? []) + array_fill_keys(array_keys($query['queues']), true);
+        }
+
+        if ($queues !== null) {
+            return self::singleQueue($queues);
+        }
+        $path = trim($parsed['path'] ?? '', '/');
+        $segments = $path === '' ? [] : explode('/', $path);
+        // An absolute DSN starts with a vhost. A suffix on a broker URL may
+        // provide just the exchange when that URL already contains the vhost.
+        $name = $segments[1] ?? ($environmentPrefix === null ? 'messages' : ($segments[0] ?? ''));
+
+        return self::queueName($name);
+    }
+
+    private static function singleQueue(array $queues): ?string
+    {
+        return count($queues) === 1 ? self::queueName((string) array_key_first($queues)) : null;
+    }
+
+    private static function queueName(string $name): ?string
+    {
+        return $name !== '' && !preg_match('~[%/?#\x00-\x20\x7f]~', $name) ? $name : null;
     }
 
     private function proxyRoutePrefix(SimpleXMLElement $proxy): ?string

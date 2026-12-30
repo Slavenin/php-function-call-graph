@@ -49,7 +49,7 @@ final class AnalyzeCommand extends Command
             ->addOption('project', 'p', InputOption::VALUE_REQUIRED, 'Project root to analyze (default: current directory)')
             ->addOption('out', 'o', InputOption::VALUE_REQUIRED, 'Output file path (call-graph.html or graph.sqlite)')
             ->addOption('format', 'f', InputOption::VALUE_REQUIRED, 'Output format: 3d (default), html (2D), dot, json, sqlite')
-            ->addOption('depth', 'd', InputOption::VALUE_REQUIRED, 'Max traversal depth in each direction (default: 8)')
+            ->addOption('depth', 'd', InputOption::VALUE_REQUIRED, 'Max traversal depth in each direction (-1 for unlimited depth, default: -1)')
             ->addOption('include-vendor', null, InputOption::VALUE_NEGATABLE, 'Include methods from referenced Composer dependencies')
             ->addOption('vendor-depth', null, InputOption::VALUE_REQUIRED, 'Max consecutive dependency methods on a path (default: 1). Implies --include-vendor')
             ->addOption('vendor-dir', null, InputOption::VALUE_REQUIRED, 'Use one Composer vendor installation for all dependency lookups. Implies --include-vendor')
@@ -147,6 +147,13 @@ final class AnalyzeCommand extends Command
 
         $format = strtolower($input->getOption('format') ?? '3d');
         $sqlite = $format === 'sqlite';
+        $depth = filter_var($input->getOption('depth') ?? -1, FILTER_VALIDATE_INT, ['options' => ['min_range' => -1]]);
+
+        if ($depth === false) {
+            $output->writeln('<error>--depth requires an integer of -1 or greater.</error>');
+
+            return Command::INVALID;
+        }
 
         if ($watch && (!$sqlite || $input->getOption('run') === true || $input->hasParameterOption('--save-evidence', true))) {
             $output->writeln('<error>--watch requires --format=sqlite and cannot be combined with --run or --save-evidence.</error>');
@@ -369,7 +376,6 @@ final class AnalyzeCommand extends Command
 
             return Command::INVALID;
         }
-        $depth = max(1, (int) ($input->getOption('depth') ?? 8));
         $includeVendor = $vendorEnabled === true || $vendorDepthOption !== null || $vendorDir !== null;
         $showInfrastructure = (bool) $input->getOption('show-infra');
         $diagnose = (bool) $input->getOption('diagnose');
@@ -387,7 +393,7 @@ final class AnalyzeCommand extends Command
         $cacheDir = is_string($cacheDirOption) && $cacheDirOption !== '' ? $cacheDirOption : null;
         $progress = $this->progressReporter($output, $input->getOption('progress') ?? true);
         // The target may itself be a vendor node. The total depth counts edges.
-        $indexVendorDepth = $sqlite ? $vendorDepth : min($vendorDepth - 1, $depth) + 1;
+        $indexVendorDepth = $sqlite || $depth === -1 ? $vendorDepth : min($vendorDepth - 1, $depth) + 1;
         $deferCycleCollection = $sqlite && !$run && $indexVendorDepth <= 1;
         $watcher = null;
         $writer = null;
@@ -441,7 +447,9 @@ final class AnalyzeCommand extends Command
             }
 
             $output->writeln(sprintf('<info>Indexing %s</info>', $projectRoot));
-            $container = $containerFile === null ? null : new CompiledContainer($containerFile, $metadata);
+            $containerName = $containerFile === null ? '' : basename($containerFile, '.xml');
+            $container = $containerFile === null ? null : new CompiledContainer($containerFile, $metadata, $config->appRules[$containerName] ?? []);
+            $generalRules = isset($config->appRules['']) ? new CompiledContainer(null, rules: $config->appRules['']) : null;
 
             if ($container !== null) {
                 $progress('message', ['message' => sprintf('Using compiled Symfony container %s', $containerFile)]);
@@ -449,11 +457,15 @@ final class AnalyzeCommand extends Command
 
             $apps = [];
             foreach ($appFiles as $app => $file) {
-                $apps[$app] = [$file, new CompiledContainer($file, $metadata)];
+                $apps[$app] = [$file, new CompiledContainer($file, $metadata, $config->appRules[$app] ?? [])];
             }
 
             if ($sqlite && $container !== null) {
-                $apps[basename($containerFile, '.xml')] = [realpath($containerFile), $container];
+                $apps[$containerName] = [realpath($containerFile), $container];
+            }
+
+            if ($sqlite && $generalRules !== null) {
+                $apps[''] = [$projectRoot, $generalRules];
             }
 
             $vendors = $watcher?->snapshot['vendors'] ?? new ComposerVendors($projectRoot, $includeTests, $vendorDir, $metadata);
@@ -469,6 +481,7 @@ final class AnalyzeCommand extends Command
                 $projectRoot, $progress, $includeTests, vendorExcludedPaths: $excluded, projectFiles: $projectFiles,
                 configFiles: $watcher?->snapshot['configFiles'],
             );
+
             $indexer = new ProjectIndexer(guardedBuild: $worker, workers: $workers);
             $index = $indexer->index(
                 $projectRoot, $includeVendor, $containerMap, $progress, $includeTests, $useCache, $cacheDir,
@@ -478,6 +491,12 @@ final class AnalyzeCommand extends Command
                 // This worker publishes once. Keep the cycle collector active during PHPStan.
                 afterAnalysis: $deferCycleCollection ? gc_disable(...) : null,
             );
+
+            if (!$sqlite && $container !== null) {
+                foreach ($container->warnings($index) as $warning) {
+                    $output->writeln('Warning: Symfony container may be out of date. ' . $warning, OutputInterface::OUTPUT_RAW);
+                }
+            }
         } catch (\RuntimeException $error) {
             $output->writeln('<error>' . OutputFormatter::escape($error->getMessage()) . '</error>');
 
@@ -498,7 +517,7 @@ final class AnalyzeCommand extends Command
             }
         }
         if ($suiteRun) {
-            $publish = function () use ($writer, $evidenceDirectory, $out, $explicitTraces, $asyncMap, $traceRoot, $index, $projectRoot, $vendors, $apps, $output, $progress, $diagnose, $assertGitUnchanged): void {
+            $publish = function () use ($writer, $evidenceDirectory, $out, $explicitTraces, $asyncMap, $traceRoot, $index, $projectRoot, $vendors, $apps, $output, $progress, $diagnose, $assertGitUnchanged, $depth): void {
                 $assertGitUnchanged();
                 $stored = self::storedEvidence($evidenceDirectory, null);
                 if (self::matchesAnyPath($out, $stored)) {
@@ -508,7 +527,7 @@ final class AnalyzeCommand extends Command
                 $progress('message', ['message' => 'Building adjacency lists']);
                 $graph = (new CallGraphBuilder())->build($index, $fresh, $asyncMap, $traceRoot, $projectRoot, storedEvidence: $stored);
                 $progress('message', ['message' => 'Writing SQLite graph and application metadata']);
-                self::writeSqlite($writer, $out, $graph, $index, $vendors, $projectRoot, $apps, $output, $diagnose, $assertGitUnchanged);
+                self::writeSqlite($writer, $out, $graph, $index, $vendors, $projectRoot, $apps, $output, $diagnose, $assertGitUnchanged, $depth);
             };
 
             try {
@@ -558,8 +577,12 @@ final class AnalyzeCommand extends Command
                 $progress('message', ['message' => 'Writing static calls directly to SQLite']);
             } else {
                 $progress('message', ['message' => 'Building adjacency lists']);
+                $compiledEdges = static function () use ($container, $generalRules, $index): iterable {
+                    yield from $container?->edges($index) ?? [];
+                    yield from $generalRules?->edges($index) ?? [];
+                };
                 $graph = (new CallGraphBuilder())->build(
-                    $index, $traces, $asyncMap, $traceRoot, $projectRoot, $saveEvidence, $sqlite ? [] : ($container?->asyncEdges($index) ?? []),
+                    $index, $traces, $asyncMap, $traceRoot, $projectRoot, $saveEvidence, $sqlite ? [] : $compiledEdges(),
                     $storedEvidence, $assertGitUnchanged,
                 );
             }
@@ -567,7 +590,7 @@ final class AnalyzeCommand extends Command
             $traceRun?->close();
         }
         if ($diagnose && !$sqlite) {
-            foreach ($container?->diagnostics() ?? [] as $message) {
+            foreach ([...($container?->diagnostics() ?? []), ...($generalRules?->diagnostics() ?? [])] as $message) {
                 $output->writeln($message, OutputInterface::OUTPUT_RAW);
             }
             $this->writeDiagnostics($output, $target, $index, $graph);
@@ -586,7 +609,7 @@ final class AnalyzeCommand extends Command
                     $indexer->commitState();
                     $watcher->checkpoint();
                 };
-                self::writeSqlite($writer, $out, $graph, $index, $vendors, $projectRoot, $apps, $output, $diagnose, $beforePublish);
+                self::writeSqlite($writer, $out, $graph, $index, $vendors, $projectRoot, $apps, $output, $diagnose, $beforePublish, $depth);
             } catch (\RuntimeException $error) {
                 $output->writeln('<error>' . OutputFormatter::escape($error->getMessage()) . '</error>');
 
@@ -633,9 +656,15 @@ final class AnalyzeCommand extends Command
         array $apps,
         OutputInterface $output,
         bool $diagnose,
-        ?callable $beforePublish = null,
+        ?callable $beforePublish,
+        int $depth,
     ): void {
-        $edges = $writer->write($out, $graph, $index, $vendors, $projectRoot, $apps, $beforePublish);
+        $edges = $writer->write($out, $graph, $index, $vendors, $projectRoot, $apps, $beforePublish, $depth);
+        foreach ($apps as $app => [, $appContainer]) {
+            foreach ($appContainer->warnings($index) as $warning) {
+                $output->writeln(sprintf('Warning: Symfony container for %s may be out of date. %s', $app, $warning), OutputInterface::OUTPUT_RAW);
+            }
+        }
         if ($diagnose) {
             foreach ($apps as $app => [, $appContainer]) {
                 foreach ($appContainer->diagnostics() as $message) {

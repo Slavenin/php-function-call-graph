@@ -54,6 +54,7 @@ SQL);
 
     $reader = new GraphReader($file, 'alpha');
     expect($reader->apps() === ['alpha', 'beta'], 'Both application overlays can be selected.');
+    expect($reader->defaultDepth() === -1, 'Indexes without settings default to unlimited depth.');
     expect($reader->search('beta') === [], 'Search excludes methods inapplicable to this app.');
     expect(array_column($reader->search('\\sHaReD\\hAnDlEr'), 'id') === [2], 'Name lookup is case-insensitive.');
     expect($reader->search('%') === [], 'Search treats wildcard characters literally.');
@@ -81,6 +82,19 @@ SQL);
     expect(!$reader->path(9, 3, 20)['found'], 'An unrelated method has no path to the target.');
     expect($reader->path(1, 3, 1)['truncated'], 'A path outside the search depth yields an explicit limit.');
     expect(count($reader->path(9, 9, 0)['slice']->nodes) === 1, 'A method reaches itself in zero steps.');
+
+    $db->exec(<<<'SQL'
+WITH RECURSIVE hops(n) AS (SELECT 110 UNION ALL SELECT n + 1 FROM hops WHERE n < 190)
+INSERT INTO methods SELECT n, 'hop' || n, 'Chain.php', n, 0, 0 FROM hops;
+INSERT INTO calls SELECT id, id + 1, file, line, 'static', 0 FROM methods WHERE id BETWEEN 110 AND 189;
+INSERT INTO calls VALUES (190, 145, 'Chain.php', 190, 'static', 0);
+INSERT INTO entries VALUES ('alpha', 110, 'command', 'long-path');
+SQL);
+    expect(!$reader->path(110, 190, 32)['found'], 'A finite depth stops before a long path.');
+    expect(count($reader->path(110, 190, -1)['slice']->edges) === 80, 'Unlimited depth reaches the end of the chain.');
+    $unlimited = $reader->overview(190, -1);
+    expect(!$unlimited['truncated'] && count($unlimited['highlighted']) === 80,
+        'Unlimited overview highlights the full entry path and finishes across a cycle.');
 
     $neighbors = $reader->neighbors(1, 1);
     expect(count($neighbors['slice']->edges) === 2, 'Neighbor slice has the async route and the confirmed direct call.');

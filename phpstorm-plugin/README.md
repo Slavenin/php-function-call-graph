@@ -7,6 +7,12 @@ the bottom docking positions.
 
 ## Install
 
+[Plugin 0.1.6 for PhpStorm 2026.3 (ZIP)](https://github.com/Slavenin/php-function-call-graph/releases/download/0.7.0/php-call-graph-phpstorm.zip)
+is included in PHP Call Graph 0.7.0. In PhpStorm, **Install Plugin from Disk**
+in the gear menu under **Settings → Plugins** installs the ZIP.
+
+### Building from source
+
 Building the plugin ZIP requires Bash, JDK 25 and a local PhpStorm 2026.3
 installation. The build command runs from the repository root.
 
@@ -15,8 +21,6 @@ bash phpstorm-plugin/build.sh /path/to/PhpStorm
 ```
 
 The build produces `phpstorm-plugin/build/php-call-graph-phpstorm.zip`.
-In PhpStorm, **Install Plugin from Disk** in the gear menu under **Settings → Plugins**
-installs this ZIP.
 
 ## Use
 
@@ -34,6 +38,9 @@ explorer selects it and highlights routes from its entry points. Otherwise
 the explorer opens the general graph.
 **Поиск → Приложение** provides manual context selection.
 
+The tool window groups methods by class by default. **Детали графа → Группировка**
+switches between methods, classes and namespaces.
+
 **Изменения ветки** opens the [branch diff view](../README.md#branch-changes).
 The menu lists changed methods by class. Selecting a method shows its direct and
 indirect callers. The pin keeps the diff view open while the caret moves in the
@@ -49,10 +56,13 @@ its declaration in the editor. Navigation resolves file paths relative to the pr
 so the open project must match the indexed project. Moving a declaration to another file
 requires an index rebuild.
 
-**Reload Page** reloads the current explorer URL without using the browser cache.
-It keeps the method and filters in the URL. It does not rebuild the index.
-**Open in Browser** opens the graph in an external browser when the embedded
-browser is unavailable or cannot render it.
+**Open in Browser**, the first toolbar button, opens the current graph
+in the default browser. It preserves the method or branch changes, application,
+depth, visible edge types, grouping, layout, selected route and graph search.
+The browser fits the graph to its window.
+
+**Reload Page** reloads the explorer from its current URL without using the
+browser cache. The URL preserves the graph settings across reloads.
 
 ## Code and checks
 

@@ -8,7 +8,8 @@ Single-method exports are available in HTML, DOT and JSON. PHPStan infers object
 types. In Symfony projects, the compiled container helps resolve interfaces to implementations.
 
 In PhpStorm, **Show in PHP Call Graph** in the editor context menu opens the graph
-below the editor for the method at the caret. [PhpStorm plugin installation](phpstorm-plugin/README.md#install).
+below the editor for the method at the caret.
+[Plugin for PhpStorm 2026.3 (ZIP)](https://github.com/Slavenin/php-function-call-graph/releases/download/0.7.0/php-call-graph-phpstorm.zip) · [Installation](phpstorm-plugin/README.md#install)
 
 ## Contents
 
@@ -44,6 +45,7 @@ to specify a compiled Symfony container XML file.
 project: /project
 format: sqlite
 out: var/graph/graph.sqlite
+depth: -1
 vendor_depth: 1
 # app_containers:
 #   app: /project/var/cache/dev/App_KernelDevDebugContainer.xml
@@ -127,8 +129,9 @@ Thick, bright lines show routes from entry points, including alternatives within
 Throughout the graph, blue-grey lines indicate static calls, green indicates calls
 confirmed by tests, purple indicates calls seen only in tests, and orange marks
 queue transitions. The application selector is available when the index contains
-multiple contexts. The browser address restores the target, application,
-depth, and vendor filter.
+multiple contexts. The browser address restores the target or branch changes,
+application, depth, vendor visibility, grouping, layout, filters and graph
+search. The **Open in Browser** button in PhpStorm uses this address.
 **Общий граф** searches for entry points in each application that contains the
 target. Entries with the same method, kind, and label appear once, with their
 applications and the shortest distance to the target.
@@ -220,6 +223,7 @@ The `--config FILE` option selects another file. [Sample configuration](call-gra
 ```yaml
 format: sqlite
 out: var/graph/graph.sqlite
+depth: -1
 vendor_depth: 1
 app_containers:
   app: var/cache/dev/App_KernelDevDebugContainer.xml
@@ -251,7 +255,7 @@ recorded in a trace from another filesystem.
 | `--project`, `-p` | current dir | Project root to analyze. |
 | `--out`, `-o` | `call-graph.html` or `graph.sqlite` | Output file path. |
 | `--format`, `-f` | `3d` | `3d`, `html` (2D), `dot`, `json`, or `sqlite`. |
-| `--depth`, `-d` | `8` | Max BFS radius in each direction from the target. |
+| `--depth`, `-d` | `-1` | Maximum number of calls in each direction from the target. `-1` removes the depth limit. `0` shows only the target. |
 | `--include-vendor` | off | Includes methods from referenced Composer dependencies. |
 | `--vendor-depth=N` | `1` | Max consecutive vendor nodes on a path. Implies `--include-vendor`. |
 | `--vendor-dir=DIR` | auto | Selects one Composer installation for dependency lookups. Paths are absolute or relative to `--project`. Implies `--include-vendor`. |
@@ -282,7 +286,8 @@ recorded in a trace from another filesystem.
 Both HTML exports include the JavaScript libraries and open offline. The
 explorer serves its bundle locally. See [library versions and licenses](public/assets/README.md).
 
-SQLite indexes all discovered methods. `--depth` applies to the other output formats.
+SQLite indexes all discovered methods and stores the configured depth as the
+web view's default. In other formats, `--depth` limits the exported graph itself.
 Each `--app-container=NAME=FILE` argument supplies one application's entry points,
 async routes and call overrides. XML paths can be relative to the current
 directory or `--project`. Class availability requires generated Composer maps
@@ -296,10 +301,30 @@ service and instances of `Symfony\Component\EventDispatcher\EventDispatcher`.
 For `addListener`, the XML must specify the event name and a callback pair
 containing a service reference (`service` or `service_closure`) and a method name.
 Repeated registrations of the same method for the same event count once. HTTP entry points
-come from the sibling `url_generating_routes.php` cache. Messenger dispatches
-are linked when the injected bus, the message created at the call site, the
-async transport and the handler can all be resolved. Dynamic messages and
-ambiguous bindings can leave gaps.
+come from the sibling `url_generating_routes.php` cache.
+
+An EventDispatcher call connects to listeners registered on the injected
+dispatcher when the event object comes from a known construction. An explicit
+literal event name or class constant takes precedence over the object class.
+Dynamic names and factory results leave gaps. An edge indicates a possible
+dispatch to a listener. Earlier listeners can stop propagation.
+
+An asynchronous Messenger
+edge is added when the injected bus, message type, transport and handler can
+all be resolved. The analyzer follows message construction, named parameter
+types and unambiguous local assignments. It accepts an empty stamp array or an
+array known to contain only `DelayStamp`. Unknown stamps can leave gaps.
+
+Messenger handlers invoked in the same process appear as static calls under
+the corresponding application. The indexer matches the message type against the
+handlers wired to that bus. A configured sender prevents a synchronous match.
+For an interface-typed parameter, the graph shows possible handlers for
+compatible message types.
+
+The CLI and explorer warn when the compiled container refers to a missing
+listener method on an indexed class or registers a known event class that the
+listener cannot accept. Regenerate the XML for the current source revision and
+republish the index to update the warnings.
 
 ### Interactive 3D view
 
@@ -472,8 +497,11 @@ are ignored.
 
 Call resolution depends on the dispatch kind.
 
-- **Virtual instance calls** (`$obj->method()`) link the call site to each applicable
-  implementation of the method on an interface or parent class.
+- **Virtual instance calls** (`$obj->method()`) through an interface or abstract
+  class link the call site to applicable implementations.
+- **Calls on `$this`** in a concrete class include the base target and overrides
+  available to subclasses that inherit the calling method. Private, final and
+  static targets keep their original resolution.
 - **Non-polymorphic calls** (`new`, `static::`, `self::`, `parent::`) resolve to a
   single target. For example, a `parent::__construct()` call in a shared abstract
   base class links to the parent constructor.
@@ -483,7 +511,7 @@ Call resolution depends on the dispatch kind.
 `--include-vendor` reads declarations for referenced dependency methods.
 `--vendor-depth=2` also analyzes calls from the first layer of vendor methods.
 The limit counts consecutive vendor nodes in either direction and resets when a
-path returns to project code. `--depth` still limits the whole path.
+path returns to project code. A finite `--depth` applies to the whole path.
 Reverse traversal uses calls found in analyzed files.
 
 Lookups use Composer's generated maps from the installation nearest to the
@@ -502,6 +530,59 @@ with a `SimpleRouter`, the analyzer reads the service wiring and finds the handl
 and physical queue in `OldSoundConsumersCollection`. It recognizes the classes
 by their bundle and class paths, with any vendor namespace prefix. A queue
 name can serve multiple routes. The graph links each sender to its handler.
+
+The index also reads direct OldSound RabbitMQ publications. The producer and
+consumer must use the same connection and exchange. A `direct` exchange also
+requires a matching routing key from the publication or producer defaults.
+A `fanout` exchange connects the publication to each configured consumer.
+Regular and batch callbacks are supported. The analyzer reads the container
+and source files without connecting to RabbitMQ.
+
+Messenger uses the configured queue name when the transport has one explicit
+queue. For AMQP, the analyzer can also infer the default queue from the DSN
+exchange segment or a literal suffix appended to an environment URL. If the
+queue is dynamic or ambiguous, the graph shows the transport name alone.
+
+`app_rules` adds named transitions per application. The empty key `''` supplies
+shared transitions, including in projects without a Symfony container. A local
+YAML overlay merges mappings and replaces transition lists. For
+`--container=FILE`, the application key is the file name without `.xml`.
+
+```yaml
+app_rules:
+  '':
+    transitions:
+      - {from: 'App\Order::prepare', to: 'App\Order::confirm', route: 'order.session'}
+  app:
+    sender_locators:
+      events:
+        bus: outbox.bus
+        locator: App\Messenger\EventSendersLocator
+        message: App\Message\OutboxEvent
+        map_argument: 1
+        fallback_argument: 0
+        other_messages: continue
+    transitions:
+      - from: 'App\Order::save'
+        to: 'App\OrderListener::onCreated'
+        route: 'order.created'
+        event: App\Event\OrderCreated
+        sender: events
+        key: order
+```
+
+`from` and `to` are indexed methods or functions. A transition may specify
+`queue` directly. With `event`, the destination must be a registered listener
+for that event in the application's XML. Specify `dispatcher` by service ID
+when the listener is registered on more than one dispatcher.
+
+A sender rule describes one custom Messenger locator on one bus. Argument
+positions are zero-based. The key must select a transport from the compiled
+map. The optional fallback argument applies when the key is absent from that
+map. With `other_messages: continue`, the rule allows later middleware to
+handle other messages. The graph displays the configured route, the
+resolved transport and its physical queue separately. Missing methods and
+unresolved rules appear in `--diagnose`.
 
 ```bash
 pcg 'App\Service\OrderService::checkout' --project=/project --format=3d \
@@ -648,6 +729,8 @@ locations, or trace evidence changed. Methods keep their IDs when their names
 stay the same. Application metadata and async edges are recalculated.
 The writer builds a fresh database if the index is missing or incompatible.
 It publishes the result by atomically replacing the SQLite file.
+The analysis service reloads the graph on the first query after publication. The
+web service waits up to 30 seconds for the analysis response.
 
 For static SQLite builds with vendor depth up to one, the writer reads
 resolved calls directly from the project index, one caller at a time.
@@ -674,10 +757,13 @@ image with PDO SQLite. If NetworkX is unavailable, graph queries return HTTP 503
 Setting `PHP_CALL_GRAPH_ANALYSIS_URL=` and recreating `web` with `--no-deps`
 enables PHP traversal for comparison.
 
-The view defaults to eight steps in each direction and fits up to 2,000 methods
-and 6,000 call edges. Web traversal allows one consecutive vendor method. The page
-reports when it reaches a limit. Highlighted routes can include inferred calls and
-configured queue transitions.
+The browser and PhpStorm use the YAML `depth` value from the published SQLite
+index. A `depth` parameter in the URL overrides it. The default `-1` allows any
+number of steps. A change to YAML takes effect after the next index build.
+The overview fits up to 2,000 methods and 6,000 call edges even with unlimited
+depth. Web traversal allows one consecutive vendor method. The page reports when
+it reaches a limit. The `neighbors` API uses one step when `depth` is omitted.
+Highlighted routes can include inferred calls and configured queue transitions.
 
 ## Development
 

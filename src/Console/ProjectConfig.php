@@ -14,7 +14,7 @@ final readonly class ProjectConfig
         'project' => 'path',
         'out' => 'path',
         'format' => 'string',
-        'depth' => 'int',
+        'depth' => 'depth',
         'include_vendor' => 'bool',
         'vendor_depth' => 'int',
         'vendor_dir' => 'path',
@@ -45,6 +45,7 @@ final readonly class ProjectConfig
         public bool $explicit = false,
         public ?string $method = null,
         public array $watch = self::WATCH_DEFAULTS,
+        public array $appRules = [],
     ) {
     }
 
@@ -95,7 +96,7 @@ final readonly class ProjectConfig
         $watch = self::watchSettings(array_key_exists('watch', $data) ? $data['watch'] : false);
 
         foreach ($data as $key => $value) {
-            if ($key === 'watch') {
+            if ($key === 'watch' || $key === 'app_rules') {
                 continue;
             }
 
@@ -147,7 +148,9 @@ final readonly class ProjectConfig
 
         $input->setOption('project', $input->getOption('project') ?? $directory);
 
-        return new self($files, $data['tests'] ?? [], $explicit !== null, $data['method'] ?? null, $watch);
+        $appRules = AppRules::read(array_key_exists('app_rules', $data) ? $data['app_rules'] : []);
+
+        return new self($files, $data['tests'] ?? [], $explicit !== null, $data['method'] ?? null, $watch, $appRules);
     }
 
     /** @return array{enabled: bool, interval: int, branches: bool, local_changes: bool} */
@@ -229,6 +232,7 @@ final readonly class ProjectConfig
         $valid = match ($type) {
             'bool' => is_bool($value),
             'int' => is_int($value) && $value > 0,
+            'depth' => is_int($value) && $value >= -1,
             'string', 'path' => self::validString($value),
             'paths' => is_array($value) && array_is_list($value),
             'apps', 'map' => is_array($value) && ($value === [] || !array_is_list($value)),

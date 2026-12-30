@@ -68,7 +68,7 @@ final class GraphSlice
         while (!$queue->isEmpty()) {
             [$node, $level, $vendorSteps] = $queue->dequeue();
 
-            if ($level >= $depth) {
+            if ($depth !== -1 && $level >= $depth) {
                 continue;
             }
 

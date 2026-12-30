@@ -138,6 +138,33 @@ try {
     expect($writer->write($staticOutput, null, $index, $vendors, $root, []) === 3, 'The direct count includes duplicate call sites and ignores missing targets.');
     $sites = $open($staticOutput)->query('SELECT file, line FROM calls ORDER BY rowid')->fetchAll(PDO::FETCH_NUM);
     expect($sites === [['Fixture.php', 8], ['Fixture.php', 8], ['Fixture.php', 10]], 'The direct writer preserves site order and duplicates.');
+
+    $legacyIndex = new ProjectIndex();
+    $legacyIndex->addMethod(new MethodInfo('retained()', null, 'retained()', $file, 3));
+    foreach ([4, 5, 6] as $version) {
+        $legacy = $root . '/legacy-' . $version . '.sqlite';
+        $writer->write($legacy, null, $legacyIndex, $vendors, $root, []);
+        $db = $open($legacy);
+        $db->exec('DROP TABLE settings; UPDATE methods SET id = 121; PRAGMA user_version = ' . $version);
+
+        if ($version < 6) {
+            $db->exec('DROP TABLE app_warnings; ALTER TABLE async DROP COLUMN transport');
+        }
+
+        if ($version === 4) {
+            $db->exec('DROP TABLE bus_calls');
+        }
+        $db = null;
+        $writer->write($legacy, null, $legacyIndex, $vendors, $root, [], static function () use ($open, $legacy, $version): void {
+            expect((int) $open($legacy)->query('PRAGMA user_version')->fetchColumn() === $version,
+                'The published database is unchanged during migration.');
+        }, defaultDepth: 17);
+        $db = $open($legacy);
+        expect((int) $db->query('SELECT id FROM methods')->fetchColumn() === 121, 'Migration preserves method IDs.');
+        expect((int) $db->query('PRAGMA user_version')->fetchColumn() === 7, 'The replacement publishes schema v7.');
+        expect((int) $db->query('SELECT default_depth FROM settings')->fetchColumn() === 17, 'Migration publishes the configured depth.');
+        expect((int) $db->query('SELECT count(*) FROM bus_calls')->fetchColumn() === 0, 'Migration installs the scoped call table.');
+    }
 } finally {
     foreach (new FilesystemIterator($root) as $entry) {
         unlink($entry->getPathname());

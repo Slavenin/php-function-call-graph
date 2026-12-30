@@ -1,6 +1,6 @@
 import sqlite3
 from collections import defaultdict
-from itertools import islice
+from itertools import count
 from sys import intern
 from typing import NamedTuple
 
@@ -24,6 +24,7 @@ class Edge(NamedTuple):
     kind: str
     route: str | None = None
     queue: str | None = None
+    transport: str | None = None
 
     def order(self):
         return self.src, self.dst, self.line, self.file, self.route is not None, self.route
@@ -59,10 +60,15 @@ class Graph:
         ):
             self._add_edge(Edge(src, dst, intern(file), line, intern(evidence), hits, "call"))
 
-        for app, src, dst, file, line, route, queue in cursor.execute(
-            "SELECT app, src, dst, file, line, route, queue FROM async ORDER BY app, rowid"
+        transport_column = "transport" if cursor.execute("SELECT 1 FROM pragma_table_info('async') WHERE name = 'transport'").fetchone() else "NULL"
+        for app, src, dst, file, line, route, queue, transport in cursor.execute(
+            f"SELECT app, src, dst, file, line, route, queue, {transport_column} FROM async ORDER BY app, rowid"
         ):
-            self._add_edge(Edge(src, dst, intern(file), line, "static", 0, "async", route, queue), intern(app))
+            self._add_edge(Edge(src, dst, intern(file), line, "static", 0, "async", route, queue, transport), intern(app))
+
+        if cursor.execute("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'bus_calls'").fetchone():
+            for app, src, dst, file, line in cursor.execute("SELECT app, src, dst, file, line FROM bus_calls"):
+                self._add_edge(Edge(src, dst, intern(file), line, "static", 0, "call"), intern(app))
 
         for app, method, kind, label in cursor.execute("SELECT app, method, kind, label FROM entries"):
             if method not in self.graph:
@@ -108,7 +114,7 @@ class Graph:
             raise LookupError("Метод отсутствует в выбранном графе.") from None
 
     def query(self, action: str, target: int, depth: int, app: str = "", vendor: bool = True, start: int | None = None) -> dict:
-        if action not in {"entries", "path", "neighbors", "overview"} or not 0 <= depth <= 32:
+        if action not in {"entries", "path", "neighbors", "overview"} or depth < -1:
             raise ValueError("Недопустимый запрос.")
         if app and app not in self.apps:
             raise LookupError("Приложение отсутствует в индексе.")
@@ -213,6 +219,8 @@ class Graph:
         return distance, retained, clipped
 
     def diff(self, depth: int, app: str, vendor: bool, component: int, diff_method: str = "") -> dict:
+        if depth < -1:
+            raise ValueError("Invalid depth")
         if app and app not in self.apps:
             raise LookupError("Приложение отсутствует в индексе.")
         hidden = self.unavailable.get(app, ()) if app else ()
@@ -306,7 +314,7 @@ class Graph:
     @staticmethod
     def _visual_node_count(nodes, edges):
         # The 3D view inserts one queue node per route, queue and handler.
-        routes = {(edge.route, edge.queue, edge.dst) for edge in edges if edge.kind == "async"}
+        routes = {(edge.route, edge.queue, edge.dst, edge.transport) for edge in edges if edge.kind == "async"}
         return len(nodes) + len(routes)
 
     def _diff_callers(self, roots, depth, scope):
@@ -345,10 +353,11 @@ class Graph:
                 if other in hidden or (other in self.vendors and (not vendor or method in self.vendors)):
                     continue
                 for source_app, edge in attributes["sites"]:
-                    if edge.kind == "async":
-                        if not source_app or source_app == app:
-                            yield edge
-                    elif edge.evidence != "static" or edge[:4] not in common_excluded and edge[:4] not in app_excluded:
+                    if source_app and source_app != app:
+                        continue
+                    if edge.kind == "async" or source_app or edge.evidence != "static" or (
+                        edge[:4] not in common_excluded and edge[:4] not in app_excluded
+                    ):
                         yield edge
 
     def _walk(self, target, depth, scope, *, reverse, stop=None, limits=None):
@@ -364,7 +373,8 @@ class Graph:
             return ids, edges, False
 
         # Match the PHP traversal's order when an equal-distance path or a cap needs a tie-break.
-        for level in range(depth + 1):
+        levels = count() if depth == -1 else range(depth + 1)
+        for level in levels:
             if not frontier:
                 break
             following = []
@@ -438,14 +448,15 @@ class Graph:
         routes = nx.DiGraph()
         routes.add_nodes_from(sources)
         routes.add_edges_from((edge.src, edge.dst) for edge in incoming if edge.src != target)
-        from_entry = {
-            method: steps for steps, layer in enumerate(islice(nx.bfs_layers(routes, sources), depth + 1))
-            for method in layer
-        }
+        from_entry = {}
+        for steps, layer in enumerate(nx.bfs_layers(routes, sources)):
+            if depth != -1 and steps > depth:
+                break
+            from_entry.update(dict.fromkeys(layer, steps))
         return [
             offset for offset, edge in enumerate(edges)
             if edge in incoming and edge.src != target and edge.src != edge.dst and edge.src in from_entry
-            and from_entry[edge.src] + 1 + to_target[edge.dst] <= depth
+            and (depth == -1 or from_entry[edge.src] + 1 + to_target[edge.dst] <= depth)
         ]
 
     def _slice(self, target, ids, edges, found, truncated):
